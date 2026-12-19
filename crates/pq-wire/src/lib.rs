@@ -26,7 +26,7 @@ pub const CHALLENGE_TRITS: usize = 64;
 pub const CHALLENGE_BYTES: usize = 16; // 64 * 2 bits
 pub const CHALLENGE_HAMMING_WEIGHT: usize = 24;
 pub const Z_DIGEST_BYTES: usize = 32;
-pub const MAX_CLIENT_PROOF_BYTES: usize = 22 * 1024; // 22 KiB
+pub const MAX_CLIENT_PROOF_BYTES: usize = 36 * 1024; // 36 KiB
 
 /// Word layout inside each 128-word slot $W[128 i .. 128(i+1)]$:
 pub const SLOT_WORD_HEADER: usize = 0;

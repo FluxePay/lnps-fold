@@ -1,0 +1,65 @@
+[package]
+name = "pq-wasm-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Browser WebWorker + IndexedDB WASM SDK for Fluxe PQ client proof generation"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm-threads = ["dep:rayon", "dep:wasm-bindgen-rayon"]
+
+[dependencies]
+blake3 = { workspace = true }
+js-sys = "0.3"
+pq-fold = { path = "../pq-fold", default-features = false }
+pq-lnps-zk = { path = "../pq-lnps-zk", default-features = false }
+pq-ring = { path = "../pq-ring", default-features = false }
+pq-spend-circuit = { path = "../pq-spend-circuit", default-features = false }
+pq-wire = { path = "../pq-wire", default-features = false }
+rayon = { version = "1.10", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
+serde-wasm-bindgen = "0.6"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasm-bindgen-rayon = { version = "1.2", optional = true }
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "DedicatedWorkerGlobalScope",
+    "DomException",
+    "Event",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "MessageEvent",
+    "Performance",
+    "Url",
+    "Window",
+    "Worker",
+    "WorkerGlobalScope",
+    "WorkerOptions",
+    "WorkerType",
+] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "-Oz",
+    "--strip-debug",
+    "--enable-simd",
+    "--enable-bulk-memory",
+    "--enable-sign-ext",
+    "--enable-nontrapping-float-to-int",
+]
