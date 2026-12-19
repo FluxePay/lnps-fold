@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pq-ring",
+    "crates/pq-wire",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.93.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+blake3 = { version = "1.8", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+rand = { version = "0.8" }
+rand_chacha = { version = "0.3" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

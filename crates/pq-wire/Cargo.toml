@@ -1,0 +1,20 @@
+[package]
+name = "pq-wire"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical no_std wire types, BLAKE3 FS transcript, 62-bit W_w slot packer, and DUMMY_NOOP_PUB for SPEC-PQ-FLUXE-AGG"
+
+[features]
+default = ["std"]
+std = ["pq-ring/std", "serde/std"]
+pure-hash = ["blake3/pure"]
+
+[dependencies]
+blake3 = { workspace = true }
+pq-ring = { path = "../pq-ring", default-features = false }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
