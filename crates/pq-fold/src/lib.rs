@@ -17,7 +17,8 @@ use alloc::vec::Vec;
 use pq_ring::{Fp64, Fp64Ext2, Rq};
 use pq_spend_circuit::{
     ACTIVE_MACRO_BLOCKS, CCS_LOG_VARS, CCS_NUM_CONS, CCS_NUM_VARS, CircuitError, CircuitParams,
-    MACRO_BLOCK_BITS, SpendCcs, SpendPublicDigests,
+    HASH_BITS, HASH_FP_ELEMS, MACRO_BLOCK_BITS, MERKLE_DEPTH, MERKLE_INPUT_BITS, NK_BITS,
+    NOTE_RHO_BITS, NOTE_TOTAL_BITS, PRF_INPUT_BITS, SpendCcs, SpendPublicDigests, layout,
 };
 use pq_wire::PublicInputs;
 use serde::{Deserialize, Serialize};
@@ -339,6 +340,33 @@ fn fold_bits_witness_subring_d8(rhos: &[[i64; D1_SUB]], bits_all: &[u8]) -> Vec<
     out
 }
 
+/// Fold `K` commitments laid out flat (`K * rank * D` `Fp64` coeffs) by `rho in S_D` into `out`.
+fn fold_commitments_subring_flat<const D: usize>(
+    rhos: &[[i64; D]],
+    u_flat: &[Fp64],
+    rank: usize,
+    out: &mut [Fp64],
+) {
+    let stride = rank * D;
+    debug_assert_eq!(u_flat.len(), rhos.len() * stride);
+    debug_assert_eq!(out.len(), stride);
+    out.fill(Fp64::ZERO);
+    for (idx, rho_i64) in rhos.iter().enumerate() {
+        let u = &u_flat[idx * stride..(idx + 1) * stride];
+        let mut rho_fp = [Fp64::ZERO; D];
+        for t in 0..D {
+            rho_fp[t] = Fp64::from_i64(rho_i64[t]);
+        }
+        for r in 0..rank {
+            let u_blk: &[Fp64; D] = u[r * D..(r + 1) * D].try_into().unwrap();
+            let prod = subring_mul_fp::<D>(&rho_fp, u_blk);
+            for t in 0..D {
+                out[r * D + t] = out[r * D + t].add(prod[t]);
+            }
+        }
+    }
+}
+
 /// Fold `K` commitments (`rank * D` `Fp64` coeffs each) by `rho in S_D`.
 fn fold_commitments_subring<const D: usize>(
     rhos: &[[i64; D]],
@@ -381,6 +409,65 @@ fn fold_polys_subring<const D: usize>(
     out
 }
 
+/// Transpose helper writing into `q` (zeroed first) with deferred `(pos, neg)` reduction:
+/// `<q, W> == sum_{r, d} weights[r * D + d] * (A * W)[r * D + d]`.
+fn transpose_subring_matrix_weights_into<const D: usize, const STEP: usize>(
+    a: &[Fp64],
+    rank: usize,
+    r_rq: usize,
+    weights: &[Fp64Ext2],
+    q: &mut [Fp64Ext2],
+) {
+    let cols_sub = r_rq * STEP;
+    debug_assert_eq!(weights.len(), rank * D);
+    debug_assert_eq!(q.len(), r_rq * 64);
+    let off = pq_ring::OFFSET as u128;
+
+    for col in 0..r_rq {
+        let base = col * 64;
+        for u in 0..STEP {
+            let k = col * STEP + u;
+            for t in 0..D {
+                let mut p0_lo = 0u128;
+                let mut p0_hi = 0u128;
+                let mut n0_lo = 0u128;
+                let mut n0_hi = 0u128;
+                let mut p1_lo = 0u128;
+                let mut p1_hi = 0u128;
+                let mut n1_lo = 0u128;
+                let mut n1_hi = 0u128;
+                for r in 0..rank {
+                    let w_r = &weights[r * D..(r + 1) * D];
+                    let a_blk = &a[(r * cols_sub + k) * D..(r * cols_sub + k + 1) * D];
+                    for i in 0..t {
+                        let av = a_blk[D + i - t].to_u64() as u128;
+                        let m0 = (w_r[i].c0.to_u64() as u128) * av;
+                        n0_lo += m0 as u64 as u128;
+                        n0_hi += m0 >> 64;
+                        let m1 = (w_r[i].c1.to_u64() as u128) * av;
+                        n1_lo += m1 as u64 as u128;
+                        n1_hi += m1 >> 64;
+                    }
+                    for i in t..D {
+                        let av = a_blk[i - t].to_u64() as u128;
+                        let m0 = (w_r[i].c0.to_u64() as u128) * av;
+                        p0_lo += m0 as u64 as u128;
+                        p0_hi += m0 >> 64;
+                        let m1 = (w_r[i].c1.to_u64() as u128) * av;
+                        p1_lo += m1 as u64 as u128;
+                        p1_hi += m1 >> 64;
+                    }
+                }
+                let c0 = Fp64::from_u128(p0_lo + p0_hi * off)
+                    .sub(Fp64::from_u128(n0_lo + n0_hi * off));
+                let c1 = Fp64::from_u128(p1_lo + p1_hi * off)
+                    .sub(Fp64::from_u128(n1_lo + n1_hi * off));
+                q[base + u + STEP * t] = Fp64Ext2::new(c0, c1);
+            }
+        }
+    }
+}
+
 /// Transpose helper: build vector `q` (`r_rq * 64` `Fp64Ext2`) such that for ALL `W`,
 /// `<q, W> == sum_{r, d} weights[r * D + d] * (A * W)[r * D + d]`.
 fn transpose_subring_matrix_weights<const D: usize, const STEP: usize>(
@@ -389,32 +476,41 @@ fn transpose_subring_matrix_weights<const D: usize, const STEP: usize>(
     r_rq: usize,
     weights: &[Fp64Ext2],
 ) -> Vec<Fp64Ext2> {
-    let cols_sub = r_rq * STEP;
-    debug_assert_eq!(weights.len(), rank * D);
     let mut q = vec![Fp64Ext2::ZERO; r_rq * 64];
-    for r in 0..rank {
-        let w_r = &weights[r * D..(r + 1) * D];
-        for col in 0..r_rq {
-            let base = col * 64;
-            for u in 0..STEP {
-                let k = col * STEP + u;
-                let a_blk = &a[(r * cols_sub + k) * D..(r * cols_sub + k + 1) * D];
-                // (a_blk * W_{col, u})[i] = sum_{t=0..D-1} a_{(i - t) mod D} * (+/- W_t)
-                for t in 0..D {
-                    let mut acc = Fp64Ext2::ZERO;
-                    for i in 0..D {
-                        if i >= t {
-                            acc += w_r[i].mul_base(a_blk[i - t]);
-                        } else {
-                            acc -= w_r[i].mul_base(a_blk[D + i - t]);
-                        }
-                    }
-                    q[base + u + STEP * t] += acc;
+    transpose_subring_matrix_weights_into::<D, STEP>(a, rank, r_rq, weights, &mut q);
+    q
+}
+
+/// Transpose helper adding directly into `q` with deferred `Ext2DotAcc` reduction:
+/// `q += transpose_inner_prod_weights(g, r_rq, delta)`.
+fn transpose_inner_prod_weights_add<const D: usize, const STEP: usize>(
+    g: &[Fp64Ext2],
+    r_rq: usize,
+    delta: &[Fp64Ext2; D],
+    q: &mut [Fp64Ext2],
+) {
+    debug_assert_eq!(g.len(), r_rq * 64);
+    debug_assert_eq!(q.len(), r_rq * 64);
+    for col in 0..r_rq {
+        let base = col * 64;
+        for u in 0..STEP {
+            let mut g_blk = [Fp64Ext2::ZERO; D];
+            for t_g in 0..D {
+                g_blk[t_g] = g[base + u + STEP * t_g];
+            }
+            for t_w in 0..D {
+                let mut pos = Ext2DotAcc::new();
+                let mut neg = Ext2DotAcc::new();
+                for t_g in 0..=t_w {
+                    pos.add_mul(delta[t_w - t_g], g_blk[t_g]);
                 }
+                for t_g in (t_w + 1)..D {
+                    neg.add_mul(delta[D + t_w - t_g], g_blk[t_g]);
+                }
+                q[base + u + STEP * t_w] += pos.finish() - neg.finish();
             }
         }
     }
-    q
 }
 
 /// Transpose helper for inner product polynomial `P(Z) = tilde_g(Z) * W(Z)`:
@@ -424,25 +520,8 @@ fn transpose_inner_prod_weights<const D: usize, const STEP: usize>(
     r_rq: usize,
     delta: &[Fp64Ext2; D],
 ) -> Vec<Fp64Ext2> {
-    debug_assert_eq!(g.len(), r_rq * 64);
     let mut q = vec![Fp64Ext2::ZERO; r_rq * 64];
-    for col in 0..r_rq {
-        let base = col * 64;
-        for u in 0..STEP {
-            for t_w in 0..D {
-                let mut acc = Fp64Ext2::ZERO;
-                for t_g in 0..D {
-                    let gv = g[base + u + STEP * t_g];
-                    if t_w >= t_g {
-                        acc += delta[t_w - t_g] * gv;
-                    } else {
-                        acc -= delta[D + t_w - t_g] * gv;
-                    }
-                }
-                q[base + u + STEP * t_w] = acc;
-            }
-        }
-    }
+    transpose_inner_prod_weights_add::<D, STEP>(g, r_rq, delta, &mut q);
     q
 }
 
@@ -465,22 +544,30 @@ fn balanced_decompose(vals: &[i64], base: i64, num_digits: usize) -> Vec<Vec<i64
     digits
 }
 
+/// In-place multilinear equality evaluation table `eq(r, .)` into `out` (`out.len() == 2^{r.len()}`).
+/// Convention: `r[0]` is MSB (`x_0`), `r[k-1]` is LSB (`x_{k-1}`).
+/// Uses `v * (1 - r) = v - v * r` to halve the number of `Fp64Ext2` multiplications.
+fn eq_table_into(r: &[Fp64Ext2], out: &mut [Fp64Ext2]) {
+    debug_assert_eq!(out.len(), 1usize << r.len());
+    out[0] = Fp64Ext2::ONE;
+    let mut cur_len = 1usize;
+    for &ri in r.iter().rev() {
+        for i in 0..cur_len {
+            let v = out[i];
+            let vr = v * ri;
+            out[cur_len + i] = vr;
+            out[i] = v - vr;
+        }
+        cur_len <<= 1;
+    }
+}
+
 /// Build multilinear equality evaluation table `eq(r, .)` of size `2^{r.len()}`.
 /// Convention: `r[0]` is MSB (`x_0`), `r[k-1]` is LSB (`x_{k-1}`).
 pub fn eq_table(r: &[Fp64Ext2]) -> Vec<Fp64Ext2> {
-    let mut table = vec![Fp64Ext2::ONE];
-    for &ri in r.iter().rev() {
-        let one_minus_r = Fp64Ext2::ONE - ri;
-        let mut next = Vec::with_capacity(table.len() * 2);
-        for &v in &table {
-            next.push(v * one_minus_r);
-        }
-        for &v in &table {
-            next.push(v * ri);
-        }
-        table = next;
-    }
-    table
+    let mut out = vec![Fp64Ext2::ZERO; 1usize << r.len()];
+    eq_table_into(r, &mut out);
+    out
 }
 
 /// Evaluate `eq(r, q)` at two points `r, q in (F_{p^2})^k`.
@@ -1216,12 +1303,473 @@ pub fn prove_fold(
     })
 }
 
-/// Non-stubbed verifier for the 2-round `SuperNeo` fold proof.
-pub fn verify_fold_skeleton(
+const SPEND_CCS_NUM_EXPLICIT: usize = 1297;
+const REG1_FULL_BLOCKS: usize = layout::NUM_BINARY_VARS / MACRO_BLOCK_BITS; // 29
+const REG1_REM_BITS: usize = layout::NUM_BINARY_VARS % MACRO_BLOCK_BITS; // 4013
+const REG1_TAIL_BITS: usize = MACRO_BLOCK_BITS - REG1_REM_BITS; // 83
+
+/// Deferred-reduction accumulator for sums of `Fp64Ext2 * Fp64Ext2` in `F_p[V]/(V^2 - 2)`.
+/// Safe without overflow for up to `~2048` accumulated products.
+#[derive(Clone, Copy)]
+struct Ext2DotAcc {
+    c0_lo: u128,
+    c0_hi: u128,
+    c1_lo: u128,
+    c1_hi: u128,
+}
+
+impl Ext2DotAcc {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            c0_lo: 0,
+            c0_hi: 0,
+            c1_lo: 0,
+            c1_hi: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn add_mul(&mut self, a: Fp64Ext2, b: Fp64Ext2) {
+        let a0 = a.c0.to_u64() as u128;
+        let a1 = a.c1.to_u64() as u128;
+        let b0 = b.c0.to_u64() as u128;
+        let b1 = b.c1.to_u64() as u128;
+
+        let p00 = a0 * b0;
+        let p11 = a1 * b1;
+        self.c0_lo += (p00 as u64 as u128) + ((p11 as u64 as u128) << 1);
+        self.c0_hi += (p00 >> 64) + ((p11 >> 64) << 1);
+
+        let p01 = a0 * b1;
+        let p10 = a1 * b0;
+        self.c1_lo += (p01 as u64 as u128) + (p10 as u64 as u128);
+        self.c1_hi += (p01 >> 64) + (p10 >> 64);
+    }
+
+    #[inline(always)]
+    fn finish(self) -> Fp64Ext2 {
+        let off = pq_ring::OFFSET as u128;
+        Fp64Ext2::new(
+            Fp64::from_u128(self.c0_lo + self.c0_hi * off),
+            Fp64::from_u128(self.c1_lo + self.c1_hi * off),
+        )
+    }
+}
+
+/// Computes `(sum_r e[r] * a_l[r], sum_r e[r] * a_r[r])` for fixed `HASH_FP_ELEMS = 14`
+/// in a single unrolled pass over `e_c0, e_c1`.
+#[inline(always)]
+fn dot14_pair(
+    e_c0: &[u64; HASH_FP_ELEMS],
+    e_c1: &[u64; HASH_FP_ELEMS],
+    al: &[u64; HASH_FP_ELEMS],
+    ar: &[u64; HASH_FP_ELEMS],
+) -> (Fp64Ext2, Fp64Ext2) {
+    let mut l0_lo = 0u128;
+    let mut l0_hi = 0u128;
+    let mut l1_lo = 0u128;
+    let mut l1_hi = 0u128;
+    let mut r0_lo = 0u128;
+    let mut r0_hi = 0u128;
+    let mut r1_lo = 0u128;
+    let mut r1_hi = 0u128;
+    for i in 0..HASH_FP_ELEMS {
+        let ec0 = e_c0[i] as u128;
+        let ec1 = e_c1[i] as u128;
+        let lv = al[i] as u128;
+        let rv = ar[i] as u128;
+        let pl0 = ec0 * lv;
+        l0_lo += pl0 as u64 as u128;
+        l0_hi += pl0 >> 64;
+        let pl1 = ec1 * lv;
+        l1_lo += pl1 as u64 as u128;
+        l1_hi += pl1 >> 64;
+        let pr0 = ec0 * rv;
+        r0_lo += pr0 as u64 as u128;
+        r0_hi += pr0 >> 64;
+        let pr1 = ec1 * rv;
+        r1_lo += pr1 as u64 as u128;
+        r1_hi += pr1 >> 64;
+    }
+    let off = pq_ring::OFFSET as u128;
+    (
+        Fp64Ext2::new(
+            Fp64::from_u128(l0_lo + l0_hi * off),
+            Fp64::from_u128(l1_lo + l1_hi * off),
+        ),
+        Fp64Ext2::new(
+            Fp64::from_u128(r0_lo + r0_hi * off),
+            Fp64::from_u128(r1_lo + r1_hi * off),
+        ),
+    )
+}
+
+/// Exact `sum_i vals[i].mul_base(coeffs[i])` with deferred `(lo, hi)` reduction (`len <= 2048`).
+#[inline]
+fn dot_ext2_fp64_slice(vals: &[Fp64Ext2], coeffs: &[Fp64]) -> Fp64Ext2 {
+    debug_assert_eq!(vals.len(), coeffs.len());
+    let mut c0_lo = 0u128;
+    let mut c0_hi = 0u128;
+    let mut c1_lo = 0u128;
+    let mut c1_hi = 0u128;
+    for (v, c) in vals.iter().zip(coeffs.iter()) {
+        let cu = c.to_u64() as u128;
+        let p0 = (v.c0.to_u64() as u128) * cu;
+        c0_lo += p0 as u64 as u128;
+        c0_hi += p0 >> 64;
+        let p1 = (v.c1.to_u64() as u128) * cu;
+        c1_lo += p1 as u64 as u128;
+        c1_hi += p1 >> 64;
+    }
+    let off = pq_ring::OFFSET as u128;
+    Fp64Ext2::new(
+        Fp64::from_u128(c0_lo + c0_hi * off),
+        Fp64::from_u128(c1_lo + c1_hi * off),
+    )
+}
+
+/// Exact `sum_{b=0..64} vals[b].mul_base(2^b)` with deferred `(lo, hi)` reduction.
+#[inline]
+fn dot_ext2_pow2_64(vals: &[Fp64Ext2]) -> Fp64Ext2 {
+    debug_assert_eq!(vals.len(), 64);
+    let mut c0_lo = 0u128;
+    let mut c0_hi = 0u128;
+    let mut c1_lo = 0u128;
+    let mut c1_hi = 0u128;
+    for (b, v) in vals.iter().enumerate() {
+        let p0 = (v.c0.to_u64() as u128) << b;
+        c0_lo += p0 as u64 as u128;
+        c0_hi += p0 >> 64;
+        let p1 = (v.c1.to_u64() as u128) << b;
+        c1_lo += p1 as u64 as u128;
+        c1_hi += p1 >> 64;
+    }
+    let off = pq_ring::OFFSET as u128;
+    Fp64Ext2::new(
+        Fp64::from_u128(c0_lo + c0_hi * off),
+        Fp64::from_u128(c1_lo + c1_hi * off),
+    )
+}
+
+/// Exact `vals[0] + 2*vals[1] + 4*vals[2] + 8*vals[3]`.
+#[inline]
+fn dot_ext2_pow2_4(vals: &[Fp64Ext2]) -> Fp64Ext2 {
+    let t = vals[3] + vals[3] + vals[2];
+    let t = t + t + vals[1];
+    t + t + vals[0]
+}
+
+/// Populates the 1,297 Region-2 entries of `eq(r_x, .)` from factored `eq_x_hi` (32) and `eq_x_lo` (4096).
+fn fill_eq_rx_reg2(
+    eq_x_hi: &[Fp64Ext2; 32],
+    eq_x_lo: &[Fp64Ext2],
+    out: &mut [Fp64Ext2; SPEND_CCS_NUM_EXPLICIT],
+) {
+    let hi29 = eq_x_hi[REG1_FULL_BLOCKS];
+    for idx in 0..REG1_TAIL_BITS {
+        out[idx] = hi29 * eq_x_lo[REG1_REM_BITS + idx];
+    }
+    let hi30 = eq_x_hi[REG1_FULL_BLOCKS + 1];
+    for idx in REG1_TAIL_BITS..SPEND_CCS_NUM_EXPLICIT {
+        out[idx] = hi30 * eq_x_lo[idx - REG1_TAIL_BITS];
+    }
+}
+
+/// Direct O(1) factored evaluation of `const_eval` without materializing 131,072-elem `eq_rx`!
+fn eval_spend_ccs_const_factored(
+    pub_inputs: &PublicInputs,
+    digests: &SpendPublicDigests,
+    eq_x_hi: &[Fp64Ext2; 32],
+    eq_x_lo: &[Fp64Ext2],
+    eq_rx_reg2: &[Fp64Ext2; SPEND_CCS_NUM_EXPLICIT],
+    eta: Fp64Ext2,
+    eta2: Fp64Ext2,
+) -> Fp64Ext2 {
+    // sum_{i=0..122,797} eq(r_x, i) = sum_{a=0..29} eq_x_hi[a] + eq_x_hi[29] * (1 - sum_{b=4013..4096} eq_x_lo[b])
+    let mut bin_sum = Fp64Ext2::ZERO;
+    for &h in &eq_x_hi[..REG1_FULL_BLOCKS] {
+        bin_sum += h;
+    }
+    let mut tail_sum = Fp64Ext2::ZERO;
+    for &l in &eq_x_lo[REG1_REM_BITS..MACRO_BLOCK_BITS] {
+        tail_sum += l;
+    }
+    bin_sum += eq_x_hi[REG1_FULL_BLOCKS] * (Fp64Ext2::ONE - tail_sum);
+    let mut const_eval = -(bin_sum * eta);
+
+    let mut c_eta2 = Fp64Ext2::ZERO;
+    for r in 0..HASH_FP_ELEMS {
+        c_eta2 -= eq_rx_reg2[28 + r].mul_base(digests.out_cm0_ajtai[r]);
+    }
+    for r in 0..HASH_FP_ELEMS {
+        c_eta2 -= eq_rx_reg2[42 + r].mul_base(digests.out_cm1_ajtai[r]);
+    }
+    for r in 0..HASH_FP_ELEMS {
+        c_eta2 -= eq_rx_reg2[56 + r].mul_base(digests.nf0_ajtai[r]);
+    }
+    for r in 0..HASH_FP_ELEMS {
+        c_eta2 -= eq_rx_reg2[70 + r].mul_base(digests.nf1_ajtai[r]);
+    }
+    for r in 0..HASH_FP_ELEMS {
+        c_eta2 -= eq_rx_reg2[980 + r].mul_base(digests.merkle_root_ajtai[r]);
+    }
+    for b in 0..64 {
+        if ((pub_inputs.fee >> b) & 1) != 0 {
+            c_eta2 -= eq_rx_reg2[994 + b];
+        }
+    }
+
+    const_eval += c_eta2 * eta2;
+    const_eval
+}
+
+/// Direct factored evaluation of `eval_mle(&q1, &r_col) = <q1, eq(r_col)>` without building
+/// `SpendCcs`, `q1`, or the 131,072-element `eq_rx` table!
+#[allow(clippy::too_many_arguments)]
+fn eval_spend_ccs_q1_rcol_factored(
+    params: &CircuitParams,
+    r_x_lo: &[Fp64Ext2],
+    r_col_lo: &[Fp64Ext2],
+    eq_x_hi: &[Fp64Ext2; 32],
+    eq_x_lo: &[Fp64Ext2],
+    eq_col_hi: &[Fp64Ext2; 32],
+    eq_col_lo: &[Fp64Ext2],
+    eq_rx_reg2: &[Fp64Ext2; SPEND_CCS_NUM_EXPLICIT],
+    eq_rcol: &[Fp64Ext2],
+    eta: Fp64Ext2,
+    eta2: Fp64Ext2,
+    a_merkle_l_t: &[[u64; HASH_FP_ELEMS]],
+    a_merkle_r_t: &[[u64; HASH_FP_ELEMS]],
+) -> Fp64Ext2 {
+    // Region 1: factored sum_{i=0..122,797} eq(r_x, i) * eq(r_col, i) in ~125 muls instead of 122,797!
+    let lo_dot = eval_eq(r_x_lo, r_col_lo);
+    let mut hi_dot = Fp64Ext2::ZERO;
+    for a in 0..REG1_FULL_BLOCKS {
+        hi_dot += eq_x_hi[a] * eq_col_hi[a];
+    }
+    let mut tail_dot = Fp64Ext2::ZERO;
+    for b in REG1_REM_BITS..MACRO_BLOCK_BITS {
+        tail_dot += eq_x_lo[b] * eq_col_lo[b];
+    }
+    let reg1_sum = hi_dot * lo_dot + (eq_x_hi[REG1_FULL_BLOCKS] * eq_col_hi[REG1_FULL_BLOCKS]) * (lo_dot - tail_dot);
+    let mut q1_rcol = reg1_sum * (Fp64Ext2::ONE + eta);
+
+    let mut q1_eta2 = Fp64Ext2::ZERO;
+    let mut row_idx = 0usize;
+
+    // 1. Input note commitments (28 rows)
+    for (note_off, cm_off) in [
+        (layout::OFF_IN_NOTE0, layout::OFF_IN_CM0),
+        (layout::OFF_IN_NOTE1, layout::OFF_IN_CM1),
+    ] {
+        let note_slice = &eq_rcol[note_off..note_off + NOTE_TOTAL_BITS];
+        for r in 0..HASH_FP_ELEMS {
+            let a_row = &params.a_note[r * NOTE_TOTAL_BITS..(r + 1) * NOTE_TOTAL_BITS];
+            let dot = dot_ext2_fp64_slice(note_slice, a_row)
+                - dot_ext2_pow2_64(&eq_rcol[cm_off + r * 64..cm_off + (r + 1) * 64]);
+            q1_eta2 += eq_rx_reg2[row_idx] * dot;
+            row_idx += 1;
+        }
+    }
+
+    // 2. Output note commitments (28 rows)
+    for note_off in [layout::OFF_OUT_NOTE0, layout::OFF_OUT_NOTE1] {
+        let note_slice = &eq_rcol[note_off..note_off + NOTE_TOTAL_BITS];
+        for r in 0..HASH_FP_ELEMS {
+            let a_row = &params.a_note[r * NOTE_TOTAL_BITS..(r + 1) * NOTE_TOTAL_BITS];
+            let dot = dot_ext2_fp64_slice(note_slice, a_row);
+            q1_eta2 += eq_rx_reg2[row_idx] * dot;
+            row_idx += 1;
+        }
+    }
+
+    // 3. Lattice-PRF nullifiers (28 rows)
+    for (nk_off, rho_off) in [
+        (layout::OFF_NK0, layout::OFF_IN_NOTE0 + 384),
+        (layout::OFF_NK1, layout::OFF_IN_NOTE1 + 384),
+    ] {
+        let nk_slice = &eq_rcol[nk_off..nk_off + NK_BITS];
+        let rho_slice = &eq_rcol[rho_off..rho_off + NOTE_RHO_BITS];
+        for r in 0..HASH_FP_ELEMS {
+            let a_row = &params.a_prf[r * PRF_INPUT_BITS..(r + 1) * PRF_INPUT_BITS];
+            let dot = dot_ext2_fp64_slice(nk_slice, &a_row[..NK_BITS])
+                + dot_ext2_fp64_slice(rho_slice, &a_row[NK_BITS..PRF_INPUT_BITS]);
+            q1_eta2 += eq_rx_reg2[row_idx] * dot;
+            row_idx += 1;
+        }
+    }
+
+    // 4. Two depth-32 Ajtai Merkle paths (2 * 32 * 14 = 896 rows)
+    debug_assert_eq!(row_idx, 84);
+    let mut merkle_dir_acc = Fp64Ext2::ZERO;
+    let mut merkle_b_total = Fp64Ext2::ZERO;
+    let mut merkle_c_total = Fp64Ext2::ZERO;
+    for path in 0..2 {
+        for level in 0..MERKLE_DEPTH {
+            let cur_off = layout::merkle_cur_offset(path, level);
+            let next_off = layout::merkle_next_cur_offset(path, level);
+            let sib_off = layout::merkle_sib_offset(path, level);
+            let dir_off = layout::merkle_dir_offset(path, level);
+
+            let e_slice = &eq_rx_reg2[row_idx..row_idx + HASH_FP_ELEMS];
+            row_idx += HASH_FP_ELEMS;
+
+            let mut e_c0 = [0u64; HASH_FP_ELEMS];
+            let mut e_c1 = [0u64; HASH_FP_ELEMS];
+            let mut e_sum = Fp64Ext2::ZERO;
+            for (r, &e) in e_slice.iter().enumerate() {
+                e_c0[r] = e.c0.to_u64();
+                e_c1[r] = e.c1.to_u64();
+                e_sum += e;
+                q1_eta2 += e * dot_ext2_pow2_64(&eq_rcol[next_off + r * 64..next_off + (r + 1) * 64]);
+            }
+            merkle_dir_acc += e_sum * eq_rcol[dir_off];
+
+            let cur_slice = &eq_rcol[cur_off..cur_off + HASH_BITS];
+            let sib_slice = &eq_rcol[sib_off..sib_off + HASH_BITS];
+            let mut acc_b = Ext2DotAcc::new();
+            let mut acc_c = Ext2DotAcc::new();
+            for k in 0..HASH_BITS {
+                let (lk, rk) = dot14_pair(&e_c0, &e_c1, &a_merkle_l_t[k], &a_merkle_r_t[k]);
+                let ck = cur_slice[k];
+                let sk = sib_slice[k];
+                acc_b.add_mul(lk - rk, sk - ck);
+                acc_c.add_mul(lk, ck);
+                acc_c.add_mul(rk, sk);
+            }
+            merkle_b_total += acc_b.finish();
+            merkle_c_total += acc_c.finish();
+        }
+    }
+    q1_rcol += merkle_dir_acc + eta * merkle_b_total;
+    q1_eta2 -= merkle_c_total;
+
+    // 5. Merkle root bit-packing (14 rows)
+    debug_assert_eq!(row_idx, 980);
+    for r in 0..HASH_FP_ELEMS {
+        q1_eta2 += eq_rx_reg2[row_idx]
+            * dot_ext2_pow2_64(&eq_rcol[layout::OFF_ROOT + r * 64..layout::OFF_ROOT + (r + 1) * 64]);
+        row_idx += 1;
+    }
+
+    // 6. Public fee bits (64 rows)
+    for b in 0..64 {
+        q1_eta2 += eq_rx_reg2[row_idx] * eq_rcol[layout::OFF_FEE + b];
+        row_idx += 1;
+    }
+
+    // 7. 64-bit balance conservation via 16 4-bit limbs (32 linear + 15 ProductZero)
+    let sixteen = Fp64::from_u64(16);
+    let thirty_two = Fp64::from_u64(32);
+    let mut prod_a_acc = Fp64Ext2::ZERO;
+    let mut prod_b_acc = Fp64Ext2::ZERO;
+    for k in 0..16 {
+        let mut lhs = dot_ext2_pow2_4(&eq_rcol[layout::OFF_IN_NOTE0 + k * 4..])
+            + dot_ext2_pow2_4(&eq_rcol[layout::OFF_IN_NOTE1 + k * 4..])
+            - dot_ext2_pow2_4(&eq_rcol[layout::OFF_SUM_LIMB + k * 4..]);
+        if k > 0 {
+            lhs += eq_rcol[layout::OFF_CARRY_IN + (k - 1)];
+        }
+        if k < 15 {
+            lhs -= eq_rcol[layout::OFF_CARRY_IN + k].mul_base(sixteen);
+        }
+        q1_eta2 += eq_rx_reg2[row_idx] * lhs;
+        row_idx += 1;
+
+        if k < 15 {
+            let eq_i = eq_rx_reg2[row_idx];
+            row_idx += 1;
+            prod_a_acc += eq_i * eq_rcol[layout::OFF_CARRY_OUT + 2 * k];
+            prod_b_acc += eq_i * eq_rcol[layout::OFF_CARRY_OUT + 2 * k + 1];
+        }
+
+        let mut rhs = dot_ext2_pow2_4(&eq_rcol[layout::OFF_OUT_NOTE0 + k * 4..])
+            + dot_ext2_pow2_4(&eq_rcol[layout::OFF_OUT_NOTE1 + k * 4..])
+            + dot_ext2_pow2_4(&eq_rcol[layout::OFF_FEE + k * 4..])
+            - dot_ext2_pow2_4(&eq_rcol[layout::OFF_SUM_LIMB + k * 4..]);
+        if k > 0 {
+            rhs += eq_rcol[layout::OFF_CARRY_OUT + 2 * (k - 1)]
+                + eq_rcol[layout::OFF_CARRY_OUT + 2 * (k - 1) + 1].mul_base(Fp64::TWO);
+        }
+        if k < 15 {
+            rhs -= eq_rcol[layout::OFF_CARRY_OUT + 2 * k].mul_base(sixteen)
+                + eq_rcol[layout::OFF_CARRY_OUT + 2 * k + 1].mul_base(thirty_two);
+        }
+        q1_eta2 += eq_rx_reg2[row_idx] * rhs;
+        row_idx += 1;
+    }
+    q1_rcol += prod_a_acc + prod_b_acc * eta;
+
+    // 8. Asset-id equality (192 rows)
+    for other_off in [
+        layout::OFF_IN_NOTE1 + 64,
+        layout::OFF_OUT_NOTE0 + 64,
+        layout::OFF_OUT_NOTE1 + 64,
+    ] {
+        for b in 0..64 {
+            q1_eta2 += eq_rx_reg2[row_idx]
+                * (eq_rcol[layout::OFF_IN_NOTE0 + 64 + b] - eq_rcol[other_off + b]);
+            row_idx += 1;
+        }
+    }
+    debug_assert_eq!(row_idx, SPEND_CCS_NUM_EXPLICIT);
+
+    q1_rcol + q1_eta2 * eta2
+}
+
+struct FoldVerifyScratch {
+    eq_x_lo: Vec<Fp64Ext2>,
+    eq_rcol: Vec<Fp64Ext2>,
+    eq_lo: Vec<Fp64Ext2>,
+    eq_r2_lo: Vec<Fp64Ext2>,
+    q_base: Vec<Fp64Ext2>,
+    g_base: Vec<Fp64Ext2>,
+    cached_circuit_seed: [u8; 32],
+    has_merkle_cache: bool,
+    a_merkle_l_t: Vec<[u64; HASH_FP_ELEMS]>,
+    a_merkle_r_t: Vec<[u64; HASH_FP_ELEMS]>,
+}
+
+impl FoldVerifyScratch {
+    fn new() -> Self {
+        Self {
+            eq_x_lo: vec![Fp64Ext2::ZERO; MACRO_BLOCK_BITS],
+            eq_rcol: vec![Fp64Ext2::ZERO; CCS_NUM_VARS],
+            eq_lo: vec![Fp64Ext2::ZERO; MACRO_BLOCK_BITS],
+            eq_r2_lo: vec![Fp64Ext2::ZERO; R2_RQ * 64],
+            q_base: vec![Fp64Ext2::ZERO; MACRO_BLOCK_BITS],
+            g_base: vec![Fp64Ext2::ZERO; R2_RQ * 64],
+            cached_circuit_seed: [0u8; 32],
+            has_merkle_cache: false,
+            a_merkle_l_t: vec![[0u64; HASH_FP_ELEMS]; HASH_BITS],
+            a_merkle_r_t: vec![[0u64; HASH_FP_ELEMS]; HASH_BITS],
+        }
+    }
+
+    fn ensure_merkle_cache(&mut self, circuit_params: &CircuitParams) {
+        if self.has_merkle_cache && self.cached_circuit_seed == circuit_params.seed_32b {
+            return;
+        }
+        for r in 0..HASH_FP_ELEMS {
+            let row = &circuit_params.a_merkle[r * MERKLE_INPUT_BITS..(r + 1) * MERKLE_INPUT_BITS];
+            let (a_l, a_r) = row.split_at(HASH_BITS);
+            for k in 0..HASH_BITS {
+                self.a_merkle_l_t[k][r] = a_l[k].to_u64();
+                self.a_merkle_r_t[k][r] = a_r[k].to_u64();
+            }
+        }
+        self.cached_circuit_seed = circuit_params.seed_32b;
+        self.has_merkle_cache = true;
+    }
+}
+
+fn verify_fold_skeleton_with_scratch(
     circuit_params: &CircuitParams,
     fold_params: &FoldParams,
     pub_inputs: &PublicInputs,
     proof: &FoldProof,
+    scratch: &mut FoldVerifyScratch,
 ) -> Result<FoldVerifierOutput, FoldError> {
     proof.digests.verify_against_public_inputs(pub_inputs)?;
     if proof.u_macro.len() != K1_MACRO_BLOCKS * N1_ROWS
@@ -1232,7 +1780,8 @@ pub fn verify_fold_skeleton(
         return Err(FoldError::MalformedProof);
     }
 
-    let ccs = SpendCcs::build(circuit_params, pub_inputs, &proof.digests);
+    scratch.ensure_merkle_cache(circuit_params);
+
     let mut transcript = FoldTranscript::new(
         &circuit_params.seed_32b,
         &fold_params.seed_32b,
@@ -1248,11 +1797,24 @@ pub fn verify_fold_skeleton(
     let eta = transcript.squeeze_ext2();
     let r_x = verify_row_sumcheck(&proof.r1_row_sc, proof.r1_row_evals, &r1, &mut transcript)?;
 
-    // 3. Verify Round 1 Col-Sumcheck
-    let eq_rx = eq_table(&r_x);
-    let (q1, const_eval) = ccs.fold_eval_query(circuit_params, &eq_rx, eta);
-    drop(eq_rx);
+    // 3. Verify Round 1 Col-Sumcheck using factored eq_x_hi (32) + eq_x_lo (4096), zero 2 MiB eq_rx!
+    let (r_x_hi, r_x_lo) = r_x.split_at(5);
+    let mut eq_x_hi = [Fp64Ext2::ZERO; 32];
+    eq_table_into(r_x_hi, &mut eq_x_hi);
+    eq_table_into(r_x_lo, &mut scratch.eq_x_lo);
+    let mut eq_rx_reg2 = [Fp64Ext2::ZERO; SPEND_CCS_NUM_EXPLICIT];
+    fill_eq_rx_reg2(&eq_x_hi, &scratch.eq_x_lo, &mut eq_rx_reg2);
+
     let eta2 = eta * eta;
+    let const_eval = eval_spend_ccs_const_factored(
+        pub_inputs,
+        &proof.digests,
+        &eq_x_hi,
+        &scratch.eq_x_lo,
+        &eq_rx_reg2,
+        eta,
+        eta2,
+    );
     let v1 = proof.r1_row_evals[0]
         + eta * proof.r1_row_evals[1]
         + eta2 * proof.r1_row_evals[2]
@@ -1264,18 +1826,64 @@ pub fn verify_fold_skeleton(
         CCS_LOG_VARS,
         &mut transcript,
     )?;
-    let q1_rcol = eval_mle(&q1, &r_col);
+
+    // Compute eq_hi (32) and eq_lo (4096) once: used for BOTH q1_rcol and P_a[29][0] reconstruction!
+    let (r_hi, r_lo) = r_col.split_at(5);
+    let mut eq_hi = [Fp64Ext2::ZERO; 32];
+    eq_table_into(r_hi, &mut eq_hi);
+    eq_table_into(r_lo, &mut scratch.eq_lo);
+
+    // Fill active circuit prefix [0..END_CIRCUIT_VARS] (all Region-2 vars < END_CIRCUIT_VARS = 119,917)
+    let end_vars = layout::END_CIRCUIT_VARS;
+    let full_col_blocks = end_vars / MACRO_BLOCK_BITS;
+    let rem_col_vars = end_vars % MACRO_BLOCK_BITS;
+    for a in 0..full_col_blocks {
+        let eh = eq_hi[a];
+        let eh_sum = eh.c0.add(eh.c1);
+        let dst = &mut scratch.eq_rcol[a * MACRO_BLOCK_BITS..(a + 1) * MACRO_BLOCK_BITS];
+        for (d, &el) in dst.iter_mut().zip(scratch.eq_lo.iter()) {
+            let t0 = eh.c0.mul(el.c0);
+            let t1 = eh.c1.mul(el.c1);
+            let c0 = t0.add(t1.double());
+            let c1 = eh_sum.mul(el.c0.add(el.c1)).sub(t0).sub(t1);
+            *d = Fp64Ext2::new(c0, c1);
+        }
+    }
+    if rem_col_vars > 0 {
+        let eh = eq_hi[full_col_blocks];
+        let eh_sum = eh.c0.add(eh.c1);
+        let dst = &mut scratch.eq_rcol[full_col_blocks * MACRO_BLOCK_BITS..end_vars];
+        for (d, &el) in dst.iter_mut().zip(scratch.eq_lo[..rem_col_vars].iter()) {
+            let t0 = eh.c0.mul(el.c0);
+            let t1 = eh.c1.mul(el.c1);
+            let c0 = t0.add(t1.double());
+            let c1 = eh_sum.mul(el.c0.add(el.c1)).sub(t0).sub(t1);
+            *d = Fp64Ext2::new(c0, c1);
+        }
+    }
+
+    let q1_rcol = eval_spend_ccs_q1_rcol_factored(
+        circuit_params,
+        r_x_lo,
+        r_lo,
+        &eq_x_hi,
+        &scratch.eq_x_lo,
+        &eq_hi,
+        &scratch.eq_lo,
+        &eq_rx_reg2,
+        &scratch.eq_rcol,
+        eta,
+        eta2,
+        &scratch.a_merkle_l_t,
+        &scratch.a_merkle_r_t,
+    );
     if col_final_claim != q1_rcol * proof.r1_col_w_eval {
         return Err(FoldError::SumcheckFailed(4));
     }
 
     // Reconstruct missing P_a[29][0] and verify sum_a eq(r_hi, a) * P_a[0] == w_rcol
-    let (r_hi, r_lo) = r_col.split_at(5);
-    let eq_hi = eq_table(r_hi);
-    let eq_lo = eq_table(r_lo);
-
     transcript.absorb_ext2_slice(&proof.p_a_coeffs);
-    let mut p_a_full = Vec::with_capacity(K1_MACRO_BLOCKS);
+    let mut p_a_full = [[Fp64Ext2::ZERO; D1_SUB]; K1_MACRO_BLOCKS];
     let mut pos = 0usize;
     let mut partial_sum = Fp64Ext2::ZERO;
     for a in 0..K1_MACRO_BLOCKS {
@@ -1290,7 +1898,7 @@ pub fn verify_fold_skeleton(
         if a < K1_MACRO_BLOCKS - 1 {
             partial_sum += eq_hi[a] * poly[0];
         }
-        p_a_full.push(poly);
+        p_a_full[a] = poly;
     }
     let last_denom = eq_hi[K1_MACRO_BLOCKS - 1];
     let last_inv = last_denom.inv().ok_or(FoldError::EvalClaimFailed)?;
@@ -1298,42 +1906,30 @@ pub fn verify_fold_skeleton(
 
     // 4. Round 1 PiRLC
     let rhos1 = transcript.squeeze_rho::<D1_SUB>(K1_MACRO_BLOCKS, RHO1_BOUND);
-    let u_macro_vecs: Vec<Vec<Fp64>> = proof
-        .u_macro
-        .chunks_exact(N1_ROWS)
-        .map(|s| s.to_vec())
-        .collect();
-    let u_star = fold_commitments_subring::<D1_SUB>(&rhos1, &u_macro_vecs, RANK1_SUB);
+    let mut u_star = [Fp64::ZERO; N1_ROWS];
+    fold_commitments_subring_flat::<D1_SUB>(&rhos1, &proof.u_macro, RANK1_SUB, &mut u_star);
     let p_star = fold_polys_subring::<D1_SUB>(&rhos1, &p_a_full);
 
     // 5. Absorb Round 2 chunk commitments
     transcript.absorb_fp64(&proof.u_chunk);
 
-    // 6. Verify Round 2 Sumcheck
+    // 6. Verify Round 2 Sumcheck (factored q2 eval without allocating 16,384-elem q2!)
     let beta = transcript.squeeze_ext2_vec(N1_ROWS);
     let delta_vec = transcript.squeeze_ext2_vec(D1_SUB);
     let delta: [Fp64Ext2; D1_SUB] = delta_vec.try_into().unwrap();
-    let q_a_macro = transpose_subring_matrix_weights::<D1_SUB, STEP1>(
+    transpose_subring_matrix_weights_into::<D1_SUB, STEP1>(
         &fold_params.a_macro,
         RANK1_SUB,
         R1_RQ,
         &beta,
+        &mut scratch.q_base,
     );
-    let q_p_macro = transpose_inner_prod_weights::<D1_SUB, STEP1>(&eq_lo, R1_RQ, &delta);
-    let mut q_base = vec![Fp64Ext2::ZERO; MACRO_BLOCK_BITS];
-    for i in 0..MACRO_BLOCK_BITS {
-        q_base[i] = q_a_macro[i] + q_p_macro[i];
-    }
-    let mut q2 = vec![Fp64Ext2::ZERO; 1usize << R2_LOG_VARS];
-    let mut pow_b = Fp64::ONE;
-    let base1_fp = Fp64::from_i64(BASE1_DEC);
-    for d in 0..DIGITS1_DEC {
-        let off = d * MACRO_BLOCK_BITS;
-        for i in 0..MACRO_BLOCK_BITS {
-            q2[off + i] = q_base[i].mul_base(pow_b);
-        }
-        pow_b = pow_b.mul(base1_fp);
-    }
+    transpose_inner_prod_weights_add::<D1_SUB, STEP1>(
+        &scratch.eq_lo,
+        R1_RQ,
+        &delta,
+        &mut scratch.q_base,
+    );
     let mut v2 = Fp64Ext2::ZERO;
     for i in 0..N1_ROWS {
         v2 += beta[i].mul_base(u_star[i]);
@@ -1344,18 +1940,42 @@ pub fn verify_fold_skeleton(
 
     let (r2_col, r2_final_claim) =
         verify_dot_sumcheck(&proof.r2_sc, proof.r2_w_eval, v2, R2_LOG_VARS, &mut transcript)?;
-    let q2_rcol = eval_mle(&q2, &r2_col);
+
+    // Split r2_col (14 vars) into top2 (digit 0..3), mid2 (chunk within digit 0..4), lo10 (1024)
+    let mut eq_r2_top2 = [Fp64Ext2::ZERO; 4];
+    let mut eq_r2_mid2 = [Fp64Ext2::ZERO; 4];
+    eq_table_into(&r2_col[0..2], &mut eq_r2_top2);
+    eq_table_into(&r2_col[2..4], &mut eq_r2_mid2);
+    eq_table_into(&r2_col[4..14], &mut scratch.eq_r2_lo);
+
+    let mut q_base_eval = Fp64Ext2::ZERO;
+    for m in 0..4 {
+        let mut inner = Fp64Ext2::ZERO;
+        let q_chunk = &scratch.q_base[m * (R2_RQ * 64)..(m + 1) * (R2_RQ * 64)];
+        for (&qv, &ev) in q_chunk.iter().zip(scratch.eq_r2_lo.iter()) {
+            inner += qv * ev;
+        }
+        q_base_eval += eq_r2_mid2[m] * inner;
+    }
+    let base1_fp = Fp64::from_i64(BASE1_DEC);
+    let base1_sq_fp = base1_fp.mul(base1_fp);
+    let digit_weight =
+        eq_r2_top2[0] + eq_r2_top2[1].mul_base(base1_fp) + eq_r2_top2[2].mul_base(base1_sq_fp);
+    let q2_rcol = q_base_eval * digit_weight;
     if r2_final_claim != q2_rcol * proof.r2_w_eval {
         return Err(FoldError::SumcheckFailed(5));
     }
 
-    // Reconstruct missing P'_b[11][0]
-    let (r2_hi, r2_lo) = r2_col.split_at(4);
-    let eq_r2_hi = eq_table(r2_hi);
-    let eq_r2_lo = eq_table(r2_lo);
+    // Reconstruct missing P'_b[11][0] using eq_r2_hi[d * 4 + m] = eq_r2_top2[d] * eq_r2_mid2[m]
+    let mut eq_r2_hi = [Fp64Ext2::ZERO; 16];
+    for d in 0..4 {
+        for m in 0..4 {
+            eq_r2_hi[d * 4 + m] = eq_r2_top2[d] * eq_r2_mid2[m];
+        }
+    }
 
     transcript.absorb_ext2_slice(&proof.p_b_coeffs);
-    let mut p_b_full = Vec::with_capacity(K2_CHUNKS);
+    let mut p_b_full = [[Fp64Ext2::ZERO; D2_SUB]; K2_CHUNKS];
     let mut pos2 = 0usize;
     let mut partial2 = Fp64Ext2::ZERO;
     for b in 0..K2_CHUNKS {
@@ -1370,7 +1990,7 @@ pub fn verify_fold_skeleton(
         if b < K2_CHUNKS - 1 {
             partial2 += eq_r2_hi[b] * poly[0];
         }
-        p_b_full.push(poly);
+        p_b_full[b] = poly;
     }
     let last2_denom = eq_r2_hi[K2_CHUNKS - 1];
     let last2_inv = last2_denom.inv().ok_or(FoldError::EvalClaimFailed)?;
@@ -1378,34 +1998,33 @@ pub fn verify_fold_skeleton(
 
     // 7. Round 2 PiRLC
     let rhos2 = transcript.squeeze_rho::<D2_SUB>(K2_CHUNKS, RHO2_BOUND);
-    let u_chunk_vecs: Vec<Vec<Fp64>> = proof
-        .u_chunk
-        .chunks_exact(N2_ROWS)
-        .map(|s| s.to_vec())
-        .collect();
-    let u_star2 = fold_commitments_subring::<D2_SUB>(&rhos2, &u_chunk_vecs, RANK2_SUB);
+    let mut u_star2 = [Fp64::ZERO; N2_ROWS];
+    fold_commitments_subring_flat::<D2_SUB>(&rhos2, &proof.u_chunk, RANK2_SUB, &mut u_star2);
     let p_star2 = fold_polys_subring::<D2_SUB>(&rhos2, &p_b_full);
 
     // 8. Final linear claim on s_i
     let gamma_u = transcript.squeeze_ext2_vec(N2_ROWS);
     let gamma_p_vec = transcript.squeeze_ext2_vec(D2_SUB);
     let gamma_p: [Fp64Ext2; D2_SUB] = gamma_p_vec.try_into().unwrap();
-    let q_a_chunk = transpose_subring_matrix_weights::<D2_SUB, STEP2>(
+    transpose_subring_matrix_weights_into::<D2_SUB, STEP2>(
         &fold_params.a_chunk,
         RANK2_SUB,
         R2_RQ,
         &gamma_u,
+        &mut scratch.g_base,
     );
-    let q_p_chunk = transpose_inner_prod_weights::<D2_SUB, STEP2>(&eq_r2_lo, R2_RQ, &gamma_p);
-    let mut g_base = vec![Fp64Ext2::ZERO; R2_RQ * 64];
-    for i in 0..(R2_RQ * 64) {
-        g_base[i] = q_a_chunk[i] + q_p_chunk[i];
-    }
+    transpose_inner_prod_weights_add::<D2_SUB, STEP2>(
+        &scratch.eq_r2_lo,
+        R2_RQ,
+        &gamma_p,
+        &mut scratch.g_base,
+    );
     let mut g_final = vec![Fp64Ext2::ZERO; M_ACC_COEFFS];
     let base2_fp = Fp64::from_i64(BASE2_DEC);
     for i in 0..(R2_RQ * 64) {
-        g_final[i] = g_base[i];
-        g_final[R2_RQ * 64 + i] = g_base[i].mul_base(base2_fp);
+        let gb = scratch.g_base[i];
+        g_final[i] = gb;
+        g_final[R2_RQ * 64 + i] = gb.mul_base(base2_fp);
     }
     let mut v_final = Fp64Ext2::ZERO;
     for i in 0..N2_ROWS {
@@ -1421,6 +2040,32 @@ pub fn verify_fold_skeleton(
         v_final,
         fold_transcript_digest,
     })
+}
+
+/// Non-stubbed verifier for the 2-round `SuperNeo` fold proof.
+pub fn verify_fold_skeleton(
+    circuit_params: &CircuitParams,
+    fold_params: &FoldParams,
+    pub_inputs: &PublicInputs,
+    proof: &FoldProof,
+) -> Result<FoldVerifierOutput, FoldError> {
+    #[cfg(feature = "std")]
+    {
+        extern crate std;
+        use std::cell::RefCell;
+        std::thread_local! {
+            static VERIFY_SCRATCH: RefCell<FoldVerifyScratch> = RefCell::new(FoldVerifyScratch::new());
+        }
+        VERIFY_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            verify_fold_skeleton_with_scratch(circuit_params, fold_params, pub_inputs, proof, &mut scratch)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut scratch = FoldVerifyScratch::new();
+        verify_fold_skeleton_with_scratch(circuit_params, fold_params, pub_inputs, proof, &mut scratch)
+    }
 }
 
 /// Silence unused CCS_NUM_CONS warning when checking constants.
@@ -1557,5 +2202,72 @@ mod tests {
         assert!(
             verify_fold_skeleton(&circuit_params, &fold_params, &pub_inputs, &bad_proof).is_err()
         );
+    }
+
+    #[test]
+    fn direct_ccs_eval_matches_spend_ccs_reference() {
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha20Rng;
+
+        let circuit_params = CircuitParams::from_seed([0xA5u8; 32]);
+        let spend = sample_spend_witness(&circuit_params);
+        let (pub_inputs, digests) = spend.compute_public_inputs(&circuit_params).unwrap();
+        let ccs = SpendCcs::build(&circuit_params, &pub_inputs, &digests);
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x1234_ABCD);
+        let r_x: Vec<Fp64Ext2> = (0..CCS_LOG_VARS)
+            .map(|_| Fp64Ext2::new(Fp64::from_u64(rng.r#gen()), Fp64::from_u64(rng.r#gen())))
+            .collect();
+        let r_col: Vec<Fp64Ext2> = (0..CCS_LOG_VARS)
+            .map(|_| Fp64Ext2::new(Fp64::from_u64(rng.r#gen()), Fp64::from_u64(rng.r#gen())))
+            .collect();
+        let eta = Fp64Ext2::new(Fp64::from_u64(rng.r#gen()), Fp64::from_u64(rng.r#gen()));
+        let eta2 = eta * eta;
+
+        let eq_rx = eq_table(&r_x);
+        let (q1_ref, const_ref) = ccs.fold_eval_query(&circuit_params, &eq_rx, eta);
+        let q1_rcol_ref = eval_mle(&q1_ref, &r_col);
+
+        let mut scratch = FoldVerifyScratch::new();
+        scratch.ensure_merkle_cache(&circuit_params);
+        let (r_x_hi, r_x_lo) = r_x.split_at(5);
+        let (r_col_hi, r_col_lo) = r_col.split_at(5);
+        let mut eq_x_hi = [Fp64Ext2::ZERO; 32];
+        let mut eq_col_hi = [Fp64Ext2::ZERO; 32];
+        eq_table_into(r_x_hi, &mut eq_x_hi);
+        eq_table_into(r_x_lo, &mut scratch.eq_x_lo);
+        eq_table_into(r_col_hi, &mut eq_col_hi);
+        eq_table_into(r_col_lo, &mut scratch.eq_lo);
+        eq_table_into(&r_col, &mut scratch.eq_rcol);
+        let mut eq_rx_reg2 = [Fp64Ext2::ZERO; SPEND_CCS_NUM_EXPLICIT];
+        fill_eq_rx_reg2(&eq_x_hi, &scratch.eq_x_lo, &mut eq_rx_reg2);
+
+        let const_fast = eval_spend_ccs_const_factored(
+            &pub_inputs,
+            &digests,
+            &eq_x_hi,
+            &scratch.eq_x_lo,
+            &eq_rx_reg2,
+            eta,
+            eta2,
+        );
+        let q1_rcol_fast = eval_spend_ccs_q1_rcol_factored(
+            &circuit_params,
+            r_x_lo,
+            r_col_lo,
+            &eq_x_hi,
+            &scratch.eq_x_lo,
+            &eq_col_hi,
+            &scratch.eq_lo,
+            &eq_rx_reg2,
+            &scratch.eq_rcol,
+            eta,
+            eta2,
+            &scratch.a_merkle_l_t,
+            &scratch.a_merkle_r_t,
+        );
+
+        assert_eq!(const_fast, const_ref, "const_eval mismatch");
+        assert_eq!(q1_rcol_fast, q1_rcol_ref, "q1_rcol mismatch");
     }
 }

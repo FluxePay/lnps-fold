@@ -750,8 +750,21 @@ impl<'a> BitReader<'a> {
         Some(b)
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, count: u32) -> Option<u32> {
+        debug_assert!(count <= 24);
+        if self.byte_pos + 4 <= self.bytes.len() {
+            let word = u32::from_le_bytes(
+                self.bytes[self.byte_pos..self.byte_pos + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let shifted = word >> self.bit_pos;
+            let total_bits = (self.bit_pos as u32) + count;
+            self.byte_pos += (total_bits >> 3) as usize;
+            self.bit_pos = (total_bits & 7) as u8;
+            return Some(shifted & ((1u32 << count) - 1));
+        }
         let mut v = 0u32;
         for i in 0..count {
             let b = self.read_bit()? as u32;
@@ -816,6 +829,7 @@ pub fn decode_z_golomb_rice(bytes: &[u8], expected_len: usize) -> Result<Vec<i64
 
 // ---------- Fast Cached-NTT Commitment & Deferred-Reduction Helpers ----------
 
+#[cfg(test)]
 fn mul_a_cm(a_cm: &[Rq], x: &[Rq; M_ACC_RQ]) -> [Rq; N_ZK_RQ] {
     let mut out = [Rq::ZERO; N_ZK_RQ];
     for r in 0..N_ZK_RQ {
@@ -996,7 +1010,8 @@ impl PrecomputedGInner {
     }
 }
 
-/// Exact inner product polynomial `sum_j tilde_g_j(X) * x_j(X) in R_p x F_{p^2}` (verifier path).
+/// Exact inner product polynomial `sum_j tilde_g_j(X) * x_j(X) in R_p x F_{p^2}` (reference).
+#[cfg(test)]
 fn eval_ring_inner_prod(g: &[Fp64Ext2], x: &[Rq; M_ACC_RQ]) -> [Fp64Ext2; 64] {
     debug_assert_eq!(g.len(), M_ACC_COEFFS);
     let mut out = [Fp64Ext2::ZERO; 64];
@@ -1133,14 +1148,12 @@ fn mul_chal_ints(c: &[i8; CHALLENGE_TRITS], x_ints: &[i64]) -> Vec<i64> {
     out
 }
 
-/// Fast column-major Stage-1 Ajtai compression: `h_lat = A_fs * w_fs` with unreduced `u128` rows
-/// (`sum <= 32768 * 2^{64} < 2^{79} << 2^{128}`).
-fn compute_stage1_h_lat_with_prefix(
-    a_fs_t: &[u64],
+/// Build the 32,768-bit (`512` `u64` words) Stage-1 input vector `w_fs` from `aux_prefix`, `t_i`, and `p_y`.
+fn build_stage1_w_words(
     aux_prefix: &blake3::Hasher,
     t_i: &[Rq; N_ZK_RQ],
     p_y: &[Fp64Ext2; 64],
-) -> [u8; H_LAT_BYTES] {
+) -> [u64; M_FS_BITS / 64] {
     let mut aux_h = aux_prefix.clone();
     // Write t_i[0..T_FS_TRUNC] directly into 4,096 B w_bytes (first 4,064 B) and hash t_i[T_FS_TRUNC..640]
     let mut w_words = [0u64; M_FS_BITS / 64];
@@ -1166,7 +1179,14 @@ fn compute_stage1_h_lat_with_prefix(
     for (k, chunk) in aux_digest.chunks_exact(8).enumerate() {
         w_words[T_FS_TRUNC + k] = u64::from_le_bytes(chunk.try_into().unwrap());
     }
+    w_words
+}
 
+/// Compute `A_fs * w_fs` over `Fp64` using column-major unreduced `u128` row accumulators.
+fn compute_stage1_h_lat_from_words(
+    a_fs_t: &[u64],
+    w_words: &[u64; M_FS_BITS / 64],
+) -> [Fp64; H_LAT_COEFFS] {
     let mut acc = [0u128; H_LAT_COEFFS];
     for (word_idx, &word) in w_words.iter().enumerate() {
         let mut w = word;
@@ -1181,11 +1201,23 @@ fn compute_stage1_h_lat_with_prefix(
             }
         }
     }
-
     let mut h_coeffs = [Fp64::ZERO; H_LAT_COEFFS];
     for r in 0..H_LAT_COEFFS {
         h_coeffs[r] = Fp64::from_u128(acc[r]);
     }
+    h_coeffs
+}
+
+/// Fast column-major Stage-1 Ajtai compression: `h_lat = A_fs * w_fs` with unreduced `u128` rows
+/// (`sum <= 32768 * 2^{64} < 2^{79} << 2^{128}`).
+fn compute_stage1_h_lat_with_prefix(
+    a_fs_t: &[u64],
+    aux_prefix: &blake3::Hasher,
+    t_i: &[Rq; N_ZK_RQ],
+    p_y: &[Fp64Ext2; 64],
+) -> [u8; H_LAT_BYTES] {
+    let w_words = build_stage1_w_words(aux_prefix, t_i, p_y);
+    let h_coeffs = compute_stage1_h_lat_from_words(a_fs_t, &w_words);
     encode_h_lat(&h_coeffs)
 }
 
@@ -1255,51 +1287,6 @@ impl ProofBody {
         }
         out.extend_from_slice(&self.z_encoded);
         out
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, ClientVerifyError> {
-        let fixed = FoldProof::EXPECTED_BYTES + N_ZK_RQ * 64 * 8 + 63 * 16;
-        if bytes.len() <= fixed {
-            return Err(ClientVerifyError::MalformedBody);
-        }
-        let fold_bytes = bytes[0..FoldProof::EXPECTED_BYTES].to_vec();
-        let mut off = FoldProof::EXPECTED_BYTES;
-
-        let mut u_i = [Rq::ZERO; N_ZK_RQ];
-        for rq in &mut u_i {
-            let mut coeffs = [Fp64::ZERO; 64];
-            for c in &mut coeffs {
-                let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                off += 8;
-                if v >= MODULUS {
-                    return Err(ClientVerifyError::NonCanonicalElement);
-                }
-                *c = Fp64::from_canonical_u64(v);
-            }
-            *rq = Rq::from_coeffs(coeffs);
-        }
-
-        let mut p_s_rest = Vec::with_capacity(63);
-        for _ in 0..63 {
-            let c0v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-            let c1v = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
-            off += 16;
-            if c0v >= MODULUS || c1v >= MODULUS {
-                return Err(ClientVerifyError::NonCanonicalElement);
-            }
-            p_s_rest.push(Fp64Ext2::new(
-                Fp64::from_canonical_u64(c0v),
-                Fp64::from_canonical_u64(c1v),
-            ));
-        }
-
-        let z_encoded = bytes[off..].to_vec();
-        Ok(Self {
-            fold_bytes,
-            u_i,
-            p_s_rest,
-            z_encoded,
-        })
     }
 }
 
@@ -1400,58 +1387,129 @@ pub fn prove_client_proof(
     Err(ClientProveError::SamplingExhausted)
 }
 
-/// Full non-stubbed verifier for `ClientPqProof`.
-pub fn verify_client_proof(
+/// Zero-copy decoded view over `ClientPqProof::body` for verification without extra allocations.
+struct ProofBodyRef<'a> {
+    fold_bytes: &'a [u8],
+    u_i: [Rq; N_ZK_RQ],
+    p_s_rest: [Fp64Ext2; 63],
+    z_encoded: &'a [u8],
+}
+
+impl<'a> ProofBodyRef<'a> {
+    fn decode(bytes: &'a [u8]) -> Result<Self, ClientVerifyError> {
+        let fixed = FoldProof::EXPECTED_BYTES + N_ZK_RQ * 64 * 8 + 63 * 16;
+        if bytes.len() <= fixed {
+            return Err(ClientVerifyError::MalformedBody);
+        }
+        let fold_bytes = &bytes[0..FoldProof::EXPECTED_BYTES];
+        let mut off = FoldProof::EXPECTED_BYTES;
+
+        let mut u_i = [Rq::ZERO; N_ZK_RQ];
+        for rq in &mut u_i {
+            let mut coeffs = [Fp64::ZERO; 64];
+            for c in &mut coeffs {
+                let v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                off += 8;
+                if v >= MODULUS {
+                    return Err(ClientVerifyError::NonCanonicalElement);
+                }
+                *c = Fp64::from_canonical_u64(v);
+            }
+            *rq = Rq::from_coeffs(coeffs);
+        }
+
+        let mut p_s_rest = [Fp64Ext2::ZERO; 63];
+        for slot in &mut p_s_rest {
+            let c0v = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let c1v = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            off += 16;
+            if c0v >= MODULUS || c1v >= MODULUS {
+                return Err(ClientVerifyError::NonCanonicalElement);
+            }
+            *slot = Fp64Ext2::new(
+                Fp64::from_canonical_u64(c0v),
+                Fp64::from_canonical_u64(c1v),
+            );
+        }
+
+        let z_encoded = &bytes[off..];
+        Ok(Self {
+            fold_bytes,
+            u_i,
+            p_s_rest,
+            z_encoded,
+        })
+    }
+}
+
+/// Verified and already-decoded components of a `ClientPqProof`, avoiding duplicate
+/// Golomb-Rice decoding, BLAKE3 hashing, and `A_cm * z_i` computation in downstream Stage-A packing.
+#[derive(Clone, Debug)]
+pub struct VerifiedClientExtract {
+    pub z_ints: Vec<i64>,
+    pub t_i: [Rq; N_ZK_RQ],
+    pub u_i: [Rq; N_ZK_RQ],
+    pub h_lat: [Fp64; H_LAT_COEFFS],
+    pub c_trits: [i8; CHALLENGE_TRITS],
+    pub h_fs: [u8; 32],
+    pub z_digest: [u8; 32],
+}
+
+/// Runs all verification checks except the final `A_fs * w_fs == h_lat` matrix multiply,
+/// returning the extracted witness components and `w_words` (`32,768` bits) for either
+/// single-proof or batched `A_fs` verification.
+fn verify_client_proof_pre_stage1(
+    pp: &ClientPublicParams,
     pub_inputs: &PublicInputs,
     proof: &ClientPqProof,
-    pp: &ClientPublicParams,
-) -> Result<(), ClientVerifyError> {
+) -> Result<(VerifiedClientExtract, [u64; M_FS_BITS / 64]), ClientVerifyError> {
     if proof.version != PROTOCOL_VERSION {
         return Err(ClientVerifyError::Wire(WireError::UnsupportedVersion));
     }
-    let total_bytes = ClientPqProof::HEADER_BYTES + proof.body.len();
+    let total_bytes = ClientPqProof::HEADER_BYTES.saturating_add(proof.body.len());
     if total_bytes > MAX_CLIENT_PROOF_BYTES {
         return Err(ClientVerifyError::Wire(WireError::ProofTooLarge));
     }
-    let _ = proof.validate_h_lat()?;
+    let h_lat = proof.validate_h_lat()?;
 
-    let body = ProofBody::decode(&proof.body)?;
-    let fold_proof = FoldProof::from_bytes(&body.fold_bytes)?;
-    let z_ints = decode_z_golomb_rice(&body.z_encoded, M_ACC_COEFFS)?;
+    let body = ProofBodyRef::decode(&proof.body)?;
+    let fold_proof = FoldProof::from_bytes(body.fold_bytes)?;
+    let z_ints = decode_z_golomb_rice(body.z_encoded, M_ACC_COEFFS)?;
 
     let mut l2_sq = 0u128;
-    for &zv in &z_ints {
+    let mut z_flat = [Fp64::ZERO; M_ACC_COEFFS];
+    for (idx, &zv) in z_ints.iter().enumerate() {
         if zv.abs() > B_Z_INF {
             return Err(ClientVerifyError::NormBoundExceeded);
         }
         let z128 = zv as i128;
         l2_sq += (z128 * z128) as u128;
+        z_flat[idx] = Fp64::from_i64(zv);
     }
     if l2_sq > B_Z_L2_SQ {
         return Err(ClientVerifyError::NormBoundExceeded);
     }
 
-    let z_rqs = ints_to_rqs(&z_ints);
-    let z_flat = rqs_to_flat_fp(&z_rqs);
     if compute_z_digest(&z_flat) != proof.z_digest {
         return Err(ClientVerifyError::InvalidZDigest);
     }
 
     let fold_v = verify_fold_skeleton(&pp.circuit, &pp.fold, pub_inputs, &fold_proof)?;
-    let (_h_fs, c_i) = derive_fs_challenge(pub_inputs, &proof.h_lat);
+    let (h_fs, c_i) = derive_fs_challenge(pub_inputs, &proof.h_lat);
 
     let mut p_s = [Fp64Ext2::ZERO; 64];
     p_s[0] = fold_v.v_final;
     p_s[1..].copy_from_slice(&body.p_s_rest);
 
-    let az = mul_a_cm(&pp.lnps.a_cm, &z_rqs);
+    // Safe: |z_ints[j]| <= B_Z_INF = 33,467,390 < 2^25 < 2^30 (exact 3-prime NTT & i128 inner prod).
+    let az = mul_a_cm_fast_ints(&pp.lnps, &z_ints);
     let mut t_i = [Rq::ZERO; N_ZK_RQ];
     for r in 0..N_ZK_RQ {
         let cu = mul_chal_rq(&c_i, &body.u_i[r]);
         t_i[r] = az[r].sub(&cu);
     }
 
-    let gz = eval_ring_inner_prod(&fold_v.g_final, &z_rqs);
+    let gz = eval_ring_inner_prod_ints(&fold_v.g_final, &z_ints);
     let cps = mul_chal_ext2(&c_i, &p_s);
     let mut p_y = [Fp64Ext2::ZERO; 64];
     for k in 0..64 {
@@ -1459,13 +1517,213 @@ pub fn verify_client_proof(
     }
 
     let aux_prefix = build_aux_prefix(&fold_v.fold_transcript_digest, &body.u_i, &p_s);
-    let expected_h_lat =
-        compute_stage1_h_lat_with_prefix(&pp.lnps.a_fs_t, &aux_prefix, &t_i, &p_y);
-    if expected_h_lat != proof.h_lat {
+    let w_words = build_stage1_w_words(&aux_prefix, &t_i, &p_y);
+
+    Ok((
+        VerifiedClientExtract {
+            z_ints,
+            t_i,
+            u_i: body.u_i,
+            h_lat,
+            c_trits: c_i,
+            h_fs,
+            z_digest: proof.z_digest,
+        },
+        w_words,
+    ))
+}
+
+/// Full non-stubbed verifier for `ClientPqProof` returning already-decoded witness components.
+pub fn verify_client_proof_extract(
+    pp: &ClientPublicParams,
+    pub_inputs: &PublicInputs,
+    proof: &ClientPqProof,
+) -> Result<VerifiedClientExtract, ClientVerifyError> {
+    let (extract, w_words) = verify_client_proof_pre_stage1(pp, pub_inputs, proof)?;
+    let expected_h_lat = compute_stage1_h_lat_from_words(&pp.lnps.a_fs_t, &w_words);
+    if expected_h_lat != extract.h_lat {
         return Err(ClientVerifyError::InvalidStage1Hash);
     }
+    Ok(extract)
+}
 
-    Ok(())
+/// Full non-stubbed verifier for `ClientPqProof`.
+pub fn verify_client_proof(
+    pub_inputs: &PublicInputs,
+    proof: &ClientPqProof,
+    pp: &ClientPublicParams,
+) -> Result<(), ClientVerifyError> {
+    verify_client_proof_extract(pp, pub_inputs, proof).map(|_| ())
+}
+
+/// Batched verifier & extractor over a chunk of `(PublicInputs, ClientPqProof)` pairs.
+///
+/// Checks `A_fs * (sum_i g_i w_{fs,i}) == sum_i g_i h_{lat,i}` across all proofs in the chunk
+/// that pass pre-Stage-1 verification, using independent deterministic Fiat-Shamir challenges
+/// `(g0_i, g1_i) in F_p x F_p` (128-bit soundness) derived from all chunk `h_lat` and `w_fs`
+/// vectors, reading the 8 MiB `A_fs` matrix once per chunk.
+///
+/// If the batched equation fails, falls back to exact per-proof `A_fs` verification so every
+/// individual `Result` is identical to `verify_client_proof_extract`.
+pub fn verify_and_extract_m1_chunk(
+    pp: &ClientPublicParams,
+    chunk: &[(PublicInputs, ClientPqProof)],
+) -> Vec<Result<VerifiedClientExtract, ClientVerifyError>> {
+    let n = chunk.len();
+    let mut results: Vec<Result<VerifiedClientExtract, ClientVerifyError>> =
+        Vec::with_capacity(n);
+    let mut pending: Vec<(usize, VerifiedClientExtract, [u64; M_FS_BITS / 64])> =
+        Vec::with_capacity(n);
+
+    for (idx, (pub_inputs, proof)) in chunk.iter().enumerate() {
+        match verify_client_proof_pre_stage1(pp, pub_inputs, proof) {
+            Ok((extract, w_words)) => {
+                results.push(Err(ClientVerifyError::InvalidStage1Hash));
+                pending.push((idx, extract, w_words));
+            }
+            Err(e) => {
+                results.push(Err(e));
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return results;
+    }
+
+    // For tiny chunks (< 4 proofs), direct addition-only A_fs is faster than 2-scalar batched muls.
+    if pending.len() < 4 {
+        for (orig_idx, extract, w_words) in pending {
+            let expected_h_lat = compute_stage1_h_lat_from_words(&pp.lnps.a_fs_t, &w_words);
+            if expected_h_lat == extract.h_lat {
+                results[orig_idx] = Ok(extract);
+            }
+        }
+        return results;
+    }
+
+    // Derive independent 128-bit Fiat-Shamir challenges (g0_i, g1_i) in F_p^2 for each pending item.
+    let mut ch_h = blake3::Hasher::new();
+    ch_h.update(b"FLUXE-PQ-AFS-BATCH-V1");
+    ch_h.update(&pp.lnps.seed_32b);
+    ch_h.update(&(pending.len() as u64).to_le_bytes());
+    for (_, extract, w_words) in &pending {
+        for c in &extract.h_lat {
+            ch_h.update(&c.to_u64().to_le_bytes());
+        }
+        for &w in w_words {
+            ch_h.update(&w.to_le_bytes());
+        }
+    }
+    let mut xof = ch_h.finalize_xof();
+    let mut raw_ch = vec![0u8; pending.len() * 16];
+    xof.fill(&mut raw_ch);
+
+    let mut g0 = Vec::with_capacity(pending.len());
+    let mut g1 = Vec::with_capacity(pending.len());
+    let mut rhs0 = [Fp64::ZERO; H_LAT_COEFFS];
+    let mut rhs1 = [Fp64::ZERO; H_LAT_COEFFS];
+
+    for (i, (_, extract, _)) in pending.iter().enumerate() {
+        let c0 = Fp64::from_u64(u64::from_le_bytes(
+            raw_ch[i * 16..i * 16 + 8].try_into().unwrap(),
+        ));
+        let c1 = Fp64::from_u64(u64::from_le_bytes(
+            raw_ch[i * 16 + 8..i * 16 + 16].try_into().unwrap(),
+        ));
+        g0.push(c0.to_u64());
+        g1.push(c1.to_u64());
+        for r in 0..H_LAT_COEFFS {
+            rhs0[r] = rhs0[r].add(c0.mul(extract.h_lat[r]));
+            rhs1[r] = rhs1[r].add(c1.mul(extract.h_lat[r]));
+        }
+    }
+
+    // Tiled column-wise accumulation: W0_tile, W1_tile (512 u128s = 8 KiB each) fit in L1 cache,
+    // and we stream the 8 MiB a_fs_t matrix exactly ONCE for the whole chunk.
+    const TILE_WORDS: usize = 8; // 8 * 64 = 512 columns per tile
+    const TILE_COLS: usize = TILE_WORDS * 64;
+    const NUM_TILES: usize = (M_FS_BITS / 64) / TILE_WORDS;
+
+    let a_fs_t = &pp.lnps.a_fs_t;
+    let mut w0_tile = [0u128; TILE_COLS];
+    let mut w1_tile = [0u128; TILE_COLS];
+    let mut lhs0_lo = [0u128; H_LAT_COEFFS];
+    let mut lhs0_hi = [0u128; H_LAT_COEFFS];
+    let mut lhs1_lo = [0u128; H_LAT_COEFFS];
+    let mut lhs1_hi = [0u128; H_LAT_COEFFS];
+
+    for tile in 0..NUM_TILES {
+        w0_tile.fill(0);
+        w1_tile.fill(0);
+        let word_base = tile * TILE_WORDS;
+        for (i, (_, _, w_words)) in pending.iter().enumerate() {
+            let gi0 = g0[i] as u128;
+            let gi1 = g1[i] as u128;
+            for wo in 0..TILE_WORDS {
+                let mut w = w_words[word_base + wo];
+                let col_off = wo * 64;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let idx = col_off + bit;
+                    w0_tile[idx] += gi0;
+                    w1_tile[idx] += gi1;
+                }
+            }
+        }
+
+        let tile_col_base = tile * TILE_COLS;
+        for c in 0..TILE_COLS {
+            let v0 = w0_tile[c];
+            let v1 = w1_tile[c];
+            if (v0 | v1) == 0 {
+                continue;
+            }
+            let w0_u = Fp64::from_u128(v0).to_u64() as u128;
+            let w1_u = Fp64::from_u128(v1).to_u64() as u128;
+            let col_off = (tile_col_base + c) * H_LAT_COEFFS;
+            let a_col = &a_fs_t[col_off..col_off + H_LAT_COEFFS];
+            for r in 0..H_LAT_COEFFS {
+                let a = a_col[r] as u128;
+                let p0 = a * w0_u;
+                lhs0_lo[r] += p0 as u64 as u128;
+                lhs0_hi[r] += p0 >> 64;
+                let p1 = a * w1_u;
+                lhs1_lo[r] += p1 as u64 as u128;
+                lhs1_hi[r] += p1 >> 64;
+            }
+        }
+    }
+
+    let off = pq_ring::OFFSET as u128;
+    let mut batch_ok = true;
+    for r in 0..H_LAT_COEFFS {
+        let l0 = Fp64::from_u128(lhs0_lo[r] + lhs0_hi[r] * off);
+        let l1 = Fp64::from_u128(lhs1_lo[r] + lhs1_hi[r] * off);
+        if l0 != rhs0[r] || l1 != rhs1[r] {
+            batch_ok = false;
+            break;
+        }
+    }
+
+    if batch_ok {
+        for (orig_idx, extract, _) in pending {
+            results[orig_idx] = Ok(extract);
+        }
+    } else {
+        // Fallback: identify exact valid/invalid proofs individually.
+        for (orig_idx, extract, w_words) in pending {
+            let expected_h_lat = compute_stage1_h_lat_from_words(a_fs_t, &w_words);
+            if expected_h_lat == extract.h_lat {
+                results[orig_idx] = Ok(extract);
+            } else {
+                results[orig_idx] = Err(ClientVerifyError::InvalidStage1Hash);
+            }
+        }
+    }
+
+    results
 }
 
 #[cfg(test)]
@@ -1659,5 +1917,93 @@ mod tests {
         std::println!("Bimodal 10k ZK test: chi2={chi2:.4} (df=19), sym_KL={kl_sym:.6}");
         assert!(chi2 < 45.0, "two-sample Chi-squared {chi2:.3} too large");
         assert!(kl_sym < 0.003, "empirical symmetric KL divergence {kl_sym:.6} too large");
+    }
+
+    #[test]
+    fn verify_extract_and_batched_chunk_soundness_and_equivalence() {
+        let pp = ClientPublicParams::from_seed([0x77u8; 32]);
+        let (wit, pub_inputs) = sample_valid_spend(&pp.circuit, 0x05);
+        let spend_proof = prove_client_proof(&pp, &pub_inputs, &wit, &[0x21u8; 32]).unwrap();
+        let dummy_wit = SpendWitness::dummy_noop();
+        let dummy_proof =
+            prove_client_proof(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x22u8; 32]).unwrap();
+
+        // 1. Check extract bit-exactness against schoolbook mul_a_cm & derive_fs_challenge
+        let ext = verify_client_proof_extract(&pp, &pub_inputs, &spend_proof).unwrap();
+        let z_rqs = ints_to_rqs(&ext.z_ints);
+        let az_ref = mul_a_cm(&pp.lnps.a_cm, &z_rqs);
+        let (exp_h_fs, exp_c) = derive_fs_challenge(&pub_inputs, &spend_proof.h_lat);
+        assert_eq!(ext.h_fs, exp_h_fs);
+        assert_eq!(ext.c_trits, exp_c);
+        assert_eq!(ext.z_digest, spend_proof.z_digest);
+        assert_eq!(ext.h_lat, spend_proof.validate_h_lat().unwrap());
+        for r in 0..N_ZK_RQ {
+            let cu = mul_chal_rq(&ext.c_trits, &ext.u_i[r]);
+            assert_eq!(ext.t_i[r], az_ref[r].sub(&cu));
+        }
+
+        // 2. Clean all-valid chunk (size 8) passes batched A_fs fast path
+        let valid_chunk: Vec<(PublicInputs, ClientPqProof)> = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (pub_inputs, spend_proof.clone())
+                } else {
+                    (DUMMY_NOOP_PUB, dummy_proof.clone())
+                }
+            })
+            .collect();
+        let res_valid = verify_and_extract_m1_chunk(&pp, &valid_chunk);
+        assert_eq!(res_valid.len(), 8);
+        for (i, r) in res_valid.iter().enumerate() {
+            let e = r.as_ref().expect("valid chunk item must pass");
+            let single = verify_client_proof_extract(&pp, &valid_chunk[i].0, &valid_chunk[i].1).unwrap();
+            assert_eq!(e.z_ints, single.z_ints);
+            assert_eq!(e.t_i, single.t_i);
+            assert_eq!(e.u_i, single.u_i);
+            assert_eq!(e.h_lat, single.h_lat);
+            assert_eq!(e.c_trits, single.c_trits);
+            assert_eq!(e.h_fs, single.h_fs);
+            assert_eq!(e.z_digest, single.z_digest);
+        }
+
+        // 3. Single-item chunk
+        let single_ok = verify_and_extract_m1_chunk(&pp, &valid_chunk[..1]);
+        assert!(single_ok[0].is_ok());
+
+        // 4. Bad-proof injection into a mixed chunk:
+        //    - idx 1: 1-bit flip in h_lat (passes pre-stage1, fails batched A_fs -> triggers fallback!)
+        //    - idx 3: tampered z_digest (fails pre-stage1)
+        //    - idx 4: tampered pub_inputs fee (fails fold)
+        //    - idx 6: oversized body (WireError::ProofTooLarge)
+        //    - idx 7: another 1-bit flip in h_lat (different bit)
+        let mut mixed = valid_chunk.clone();
+        mixed[1].1.h_lat[0] ^= 0x01;
+        mixed[3].1.z_digest[0] ^= 0x80;
+        mixed[4].0.fee += 1;
+        mixed[6].1.body.resize(MAX_CLIENT_PROOF_BYTES, 0);
+        mixed[7].1.h_lat[255] ^= 0x04;
+
+        let res_mixed = verify_and_extract_m1_chunk(&pp, &mixed);
+        assert_eq!(res_mixed.len(), 8);
+        for i in 0..8 {
+            let expected = verify_client_proof_extract(&pp, &mixed[i].0, &mixed[i].1);
+            match (&res_mixed[i], &expected) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.h_fs, b.h_fs);
+                    assert_eq!(a.t_i, b.t_i);
+                    assert_eq!(a.z_ints, b.z_ints);
+                }
+                (Err(ea), Err(eb)) => assert_eq!(ea, eb, "error mismatch at idx {i}"),
+                _ => panic!("ok/err mismatch at idx {i}: batch={:?} vs single={:?}", res_mixed[i].is_ok(), expected.is_ok()),
+            }
+        }
+        assert!(res_mixed[0].is_ok());
+        assert_eq!(res_mixed[1].as_ref().unwrap_err(), &ClientVerifyError::InvalidStage1Hash);
+        assert!(res_mixed[2].is_ok());
+        assert_eq!(res_mixed[3].as_ref().unwrap_err(), &ClientVerifyError::InvalidZDigest);
+        assert!(res_mixed[4].is_err());
+        assert!(res_mixed[5].is_ok());
+        assert_eq!(res_mixed[6].as_ref().unwrap_err(), &ClientVerifyError::Wire(WireError::ProofTooLarge));
+        assert_eq!(res_mixed[7].as_ref().unwrap_err(), &ClientVerifyError::InvalidStage1Hash);
     }
 }
