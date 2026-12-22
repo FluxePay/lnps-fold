@@ -4,7 +4,8 @@
 //! - Uses $R_{p,256}$-module commitment matrices `A_1` ($2 \times 128$, `143.9b`/`128.8b` PQ MSIS)
 //!   and `A_0` ($2 \times 16$, `161.7b`/`146.0b` PQ MSIS) with rank `r = 2` (`512` rows) everywhere.
 //! - Commutative subring folding challenges $\rho \in \mathcal{C}_{S_{64}} \subset S_{64} \subset R_{p,256}$
-//!   ($Y = X^4$, weight `36` in `{-2, -1, +1, +2}`, `131.96` bits entropy, 100% Trap #2 commutativity).
+//!   ($Y = X^4$, degree-1 linear bit-map from 3 `Fp64` limbs = `192` bits -> `{-2, -1, 0, +1, +2}`,
+//!   `128.00` bits min-entropy / `140.33` bits collision soundness, 100% Trap #2 commutativity).
 //! - Level 1: `K1 = 4` blocks $\times$ `128` rings $\to$ `W^{(1)}` (`128` rings, zero base decomposition).
 //! - Level 2: `K2 = 8` blocks $\times$ `16` rings + fresh MLWE error $e_{2,b} \sim D_{\mathbb{Z}^{512}, 16}$
 //!   $\to$ `(s_i, e_i, u_i = A_0 s_i + e_i)` (`16` rings = `4,096` scalars, `||s_i||_2 <= 28_000`, `||e_i||_2 <= 12_000`).
@@ -40,7 +41,7 @@ pub const M_E_SCALARS: usize = RANK_V2 * RING_DIM_256; // 512
 
 pub const S64_DIM: usize = 64;
 pub const S64_STEP: usize = RING_DIM_256 / S64_DIM; // 4 (Y = X^4)
-pub const S64_CHAL_WEIGHT: usize = 36; // wt(rho) = 36 in {-2, -1, +1, +2} -> 131.96 bits
+pub const S64_CHAL_LIMBS: usize = 3; // 3 Fp64 limbs = 192 bits -> 64 x 3-bit linear map in {-2..=+2}
 
 pub const SIGMA_E2: u64 = 16; // fresh Level-2 MLWE error std dev
 pub const MAX_E2_ABS: i64 = 96; // 6 * sigma_{e,2}
@@ -501,6 +502,24 @@ pub struct FoldTranscriptV2 {
     pub sponge: Poseidon2Sponge,
 }
 
+/// Degree-1 linear bit-map from `3` canonical `Fp64` limbs (`192` bits LSB-first)
+/// to $\rho \in \mathcal{C}_{S_{64}} \subset \{-2, -1, 0, +1, +2\}^{64}$ (`PROTOCOL_CONTRACT_V2.md` §2.2):
+/// `bit(k) = (limbs[k / 64].to_u64() >> (k % 64)) & 1`,
+/// `rho[t] = bit(3*t) + bit(3*t + 1) + 2 * bit(3*t + 2) - 2`.
+#[inline]
+pub fn rho_s64_from_limbs(limbs: &[Fp64; S64_CHAL_LIMBS]) -> [i8; S64_DIM] {
+    let raw = [limbs[0].to_u64(), limbs[1].to_u64(), limbs[2].to_u64()];
+    let bit = |k: usize| -> i8 { ((raw[k >> 6] >> (k & 63)) & 1) as i8 };
+    let mut rho = [0i8; S64_DIM];
+    for t in 0..S64_DIM {
+        let b0 = bit(3 * t);
+        let b1 = bit(3 * t + 1);
+        let b2 = bit(3 * t + 2);
+        rho[t] = b0 + b1 + 2 * b2 - 2;
+    }
+    rho
+}
+
 impl FoldTranscriptV2 {
     pub fn new(
         poseidon2_params: Poseidon2Params,
@@ -537,45 +556,18 @@ impl FoldTranscriptV2 {
         self.sponge.squeeze_ext2_vec(n)
     }
 
-    /// Deterministically sample `k` challenges in $\mathcal{C}_{S_{64}}$:
-    /// `wt(rho) = 36`, nonzero coeffs in `{-2, -1, +1, +2}` (§2.2).
+    /// Deterministically sample `k` challenges in $\mathcal{C}_{S_{64}}$ via the degree-1
+    /// linear bit-map over `3` squeezed canonical `Fp64` limbs (`192` bits) per $\rho$ (§2.2):
+    /// `rho[t] = b_{3t} + b_{3t+1} + 2 * b_{3t+2} - 2` in `{-2, -1, 0, +1, +2}`.
     pub fn squeeze_rho_s64(&mut self, k: usize) -> Vec<[i8; S64_DIM]> {
         let mut out = Vec::with_capacity(k);
         for _ in 0..k {
-            let mut indices = [0u8; S64_DIM];
-            for i in 0..S64_DIM {
-                indices[i] = i as u8;
-            }
-            // 36-step partial Fisher-Yates using 18 squeezed Fp64 (2 x u32 per Fp64)
-            for pair in 0..(S64_CHAL_WEIGHT / 2) {
-                let limb = self.sponge.squeeze_fp64().to_u64();
-                for half in 0..2 {
-                    let step = pair * 2 + half;
-                    let r = ((limb >> (half * 32)) & 0xFFFF_FFFF) as u64;
-                    let rem = (S64_DIM - step) as u64;
-                    let j = step + ((r * rem) >> 32) as usize;
-                    indices.swap(step, j);
-                }
-            }
-            // 36 x 2 = 72 bits for values {-2, -1, +1, +2}
-            let bits0 = self.sponge.squeeze_fp64().to_u64(); // 32 entries (64 bits)
-            let bits1 = self.sponge.squeeze_fp64().to_u64(); // 4 entries (8 bits)
-            let mut rho = [0i8; S64_DIM];
-            for m in 0..S64_CHAL_WEIGHT {
-                let code = if m < 32 {
-                    (bits0 >> (2 * m)) & 3
-                } else {
-                    (bits1 >> (2 * (m - 32))) & 3
-                };
-                let val = match code {
-                    0 => -2i8,
-                    1 => -1i8,
-                    2 => 1i8,
-                    _ => 2i8,
-                };
-                rho[indices[m] as usize] = val;
-            }
-            out.push(rho);
+            let limbs = [
+                self.sponge.squeeze_fp64(),
+                self.sponge.squeeze_fp64(),
+                self.sponge.squeeze_fp64(),
+            ];
+            out.push(rho_s64_from_limbs(&limbs));
         }
         out
     }
@@ -1339,11 +1331,16 @@ mod tests {
         );
         let rhos = tr.squeeze_rho_s64(2);
         let rho = rhos[0];
-        let nonzero = rho.iter().filter(|&&x| x != 0).count();
-        assert_eq!(nonzero, S64_CHAL_WEIGHT);
         for &v in &rho {
-            assert!(v >= -2 && v <= 2);
+            assert!((-2..=2).contains(&v));
         }
+        // Verify exact linear bit-map on all 8 three-bit patterns
+        let all_zero = rho_s64_from_limbs(&[Fp64::ZERO; 3]);
+        assert!(all_zero.iter().all(|&v| v == -2));
+        let all_ones = rho_s64_from_limbs(&[Fp64::from_canonical_u64(u64::MAX - 59); 3]);
+        assert_eq!(all_ones[63], 2);
+        let pat = rho_s64_from_limbs(&[Fp64::from_u64(0b111_110_101_100_011_010_001_000), Fp64::ZERO, Fp64::ZERO]);
+        assert_eq!(&pat[0..8], &[-2, -1, -1, 0, 0, 1, 1, 2]);
 
         // Verify mul_s64_rq256 matches full Rq256::mul(&embed_s64_in_rq256(rho), x)
         let rho_rq = embed_s64_in_rq256(&rho);
