@@ -1,19 +1,23 @@
-//! `pq-wasm-sdk`: Browser WebWorker + IndexedDB WASM SDK for Fluxe PQ client proof generation.
+//! `pq-wasm-sdk`: Browser WebWorker + IndexedDB WASM SDK for Fluxe PQ Wave-2 client proof generation.
 //!
 //! Exports:
-//! - `init_matrix_cache(seed_32b)`: Expands public Ajtai matrices via `BLAKE3` XOF and persists
-//!   them to `IndexedDB` (`fluxe_pq_cache_v1`), keeping the live instance in WASM memory.
+//! - `init_matrix_cache(seed_32b)`: Expands Wave-2 public Ajtai matrices (`A_1, A_0, A_ring, delta`)
+//!   via `SHAKE256` XOF (zero `8 MiB` `A_fs` matrix) and persists a verification fingerprint to
+//!   `IndexedDB` (`fluxe_pq_cache_v2`), keeping the live instance in WASM memory.
 //! - `prove_shielded_tx(witness, pub_inputs_bytes, rng_seed)`: Non-blocking Promise API
-//!   executing full 2-in-2-out CCS + 2-round `SuperNeo` fold + LNPS proof generation
-//!   off the main thread (single `WebWorker` when in `Window`, async Promise in Worker/Node).
-//! - `verify_client_proof_wasm(pub_inputs_bytes, proof_bytes)`: Full non-stubbed verifier.
+//!   executing full 2-in-2-out CCS + pure-$R_{p,256}^2$ 2-level fold + Pretzel iterative transport
+//!   + quantized commitment labels + 4-perm `SHAKE256` FS proof generation off the main thread
+//!   (single `WebWorker` when in `Window`, async Promise in Worker/Node).
+//! - `verify_shielded_tx_sync(pub_inputs_bytes, proof_bytes)`: Full non-stubbed Wave-2 verifier.
 //! - Heap telemetry (`wasm_current_heap_bytes`, `wasm_peak_heap_bytes`, `wasm_linear_memory_bytes`).
 //! - Optional `wasm-threads` feature (`wasm-bindgen-rayon`, `default = []`).
 
 use js_sys::{Array, ArrayBuffer, Object, Promise, Reflect, Uint8Array};
-use pq_lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof};
+use pq_lnps_zk::v2::{ClientPublicParamsV2, prove_client_proof_v2, verify_client_proof_v2};
 use pq_spend_circuit::SpendWitness;
-use pq_wire::{ClientPqProof, PUBLIC_INPUTS_BYTES, PublicInputs};
+use pq_wire::shake256::Shake256;
+use pq_wire::v2::{ClientPqProofV2, PROTOCOL_VERSION_V2};
+use pq_wire::{PUBLIC_INPUTS_BYTES, PublicInputs};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -104,6 +108,11 @@ pub fn wasm_reset_peak_heap() {
 }
 
 #[wasm_bindgen]
+pub fn wasm_protocol_version() -> u8 {
+    PROTOCOL_VERSION_V2
+}
+
+#[wasm_bindgen]
 pub fn wasm_linear_memory_bytes() -> usize {
     #[cfg(target_arch = "wasm32")]
     {
@@ -118,7 +127,7 @@ pub fn wasm_linear_memory_bytes() -> usize {
 // ---------- Cached Parameters & IndexedDB Persistence ----------
 
 thread_local! {
-    static PP_CACHE: RefCell<Option<ClientPublicParams>> = const { RefCell::new(None) };
+    static PP_CACHE: RefCell<Option<ClientPublicParamsV2>> = const { RefCell::new(None) };
 }
 
 fn seed_to_hex(seed: &[u8; 32]) -> String {
@@ -168,12 +177,12 @@ fn await_idb_request(req: &web_sys::IdbRequest) -> Promise {
 }
 
 async fn open_matrix_db(factory: &web_sys::IdbFactory) -> Result<web_sys::IdbDatabase, JsValue> {
-    let open_req = factory.open_with_u32("fluxe_pq_cache_v1", 1)?;
+    let open_req = factory.open_with_u32("fluxe_pq_cache_v2", 1)?;
     let upgrade_req = open_req.clone();
     let on_upgrade = Closure::once(Box::new(move |_ev: web_sys::Event| {
         if let Ok(res) = upgrade_req.result() {
             if let Ok(db) = res.dyn_into::<web_sys::IdbDatabase>() {
-                let _ = db.create_object_store("matrix_v1");
+                let _ = db.create_object_store("matrix_v2");
             }
         }
     }) as Box<dyn FnOnce(web_sys::Event)>);
@@ -188,8 +197,8 @@ async fn open_matrix_db(factory: &web_sys::IdbFactory) -> Result<web_sys::IdbDat
 }
 
 async fn idb_get_bytes(db: &web_sys::IdbDatabase, key: &str) -> Result<Option<Vec<u8>>, JsValue> {
-    let tx = db.transaction_with_str_and_mode("matrix_v1", web_sys::IdbTransactionMode::Readonly)?;
-    let store = tx.object_store("matrix_v1")?;
+    let tx = db.transaction_with_str_and_mode("matrix_v2", web_sys::IdbTransactionMode::Readonly)?;
+    let store = tx.object_store("matrix_v2")?;
     let req = store.get(&JsValue::from_str(key))?;
     let res = JsFuture::from(await_idb_request(&req)).await?;
     if res.is_undefined() || res.is_null() {
@@ -203,16 +212,16 @@ async fn idb_get_bytes(db: &web_sys::IdbDatabase, key: &str) -> Result<Option<Ve
 
 async fn idb_put_bytes(db: &web_sys::IdbDatabase, key: &str, data: &[u8]) -> Result<(), JsValue> {
     let tx =
-        db.transaction_with_str_and_mode("matrix_v1", web_sys::IdbTransactionMode::Readwrite)?;
-    let store = tx.object_store("matrix_v1")?;
+        db.transaction_with_str_and_mode("matrix_v2", web_sys::IdbTransactionMode::Readwrite)?;
+    let store = tx.object_store("matrix_v2")?;
     let arr = Uint8Array::from(data);
     let req = store.put_with_key(&arr.into(), &JsValue::from_str(key))?;
     let _ = JsFuture::from(await_idb_request(&req)).await?;
     Ok(())
 }
 
-/// Initialize & cache the deterministic Ajtai matrix parameters from `seed_32b` (`BLAKE3` XOF),
-/// persisting a metadata + verification fingerprint record in `IndexedDB` (`fluxe_pq_cache_v1`)
+/// Initialize & cache the deterministic Wave-2 public parameters from `seed_32b` (`SHAKE256` XOF),
+/// persisting a metadata + verification fingerprint record in `IndexedDB` (`fluxe_pq_cache_v2`)
 /// when `indexedDB` is present (browser or `fake-indexeddb` in Node).
 #[wasm_bindgen]
 pub fn init_matrix_cache(seed_32b: &[u8]) -> Promise {
@@ -233,24 +242,28 @@ pub fn init_matrix_cache(seed_32b: &[u8]) -> Promise {
         let pp = if already_loaded {
             PP_CACHE.with(|cell| cell.borrow().clone().unwrap())
         } else {
-            let built = ClientPublicParams::from_seed(seed);
+            let built = ClientPublicParamsV2::from_seed(seed);
             PP_CACHE.with(|cell| {
                 *cell.borrow_mut() = Some(built.clone());
             });
             built
         };
 
-        // Persist compact XOF seed + A_fs/A_cm commitment header into IndexedDB
-        // (avoids storing 8.9 MiB redundantly if seed-expanded in <15ms, or persists verification tag)
+        // Persist compact XOF seed + A_ring / delta verification fingerprint into IndexedDB
         if let Some(factory) = get_indexed_db_factory() {
             if let Ok(db) = open_matrix_db(&factory).await {
                 let existing = idb_get_bytes(&db, &key).await.ok().flatten();
-                let mut fp_hasher = blake3::Hasher::new();
+                let mut fp_hasher = Shake256::new();
+                fp_hasher.update(b"FLUXE-PQ-IDB-FP-V2");
                 fp_hasher.update(&seed);
-                for v in pp.lnps.a_fs_t.iter().take(64) {
-                    fp_hasher.update(&v.to_le_bytes());
+                for v in pp.a_ring.a_base.iter().take(64) {
+                    fp_hasher.update(&v.to_u64().to_le_bytes());
                 }
-                let fingerprint = *fp_hasher.finalize().as_bytes();
+                for v in pp.delta[0].coeffs.iter().take(16) {
+                    fp_hasher.update(&v.to_u64().to_le_bytes());
+                }
+                let mut fingerprint = [0u8; 32];
+                fp_hasher.finalize_xof().read(&mut fingerprint);
                 let expected_blob: Vec<u8> = [seed.as_slice(), fingerprint.as_slice()].concat();
                 if existing.as_deref() != Some(expected_blob.as_slice()) {
                     let _ = idb_put_bytes(&db, &key, &expected_blob).await;
@@ -291,7 +304,7 @@ pub fn prove_shielded_tx_sync(
         let pp = borrow.as_ref().ok_or_else(|| {
             JsValue::from_str("matrix cache not initialized: call init_matrix_cache(seed) first")
         })?;
-        prove_client_proof(pp, &pub_inputs, &witness, &seed)
+        prove_client_proof_v2(pp, &pub_inputs, &witness, &seed)
             .map_err(|e| JsValue::from_str(&format!("prove failed: {e:?}")))
     })?;
 
@@ -301,7 +314,7 @@ pub fn prove_shielded_tx_sync(
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
-/// Synchronous proof verification entrypoint (uses cached `ClientPublicParams`).
+/// Synchronous proof verification entrypoint (uses cached `ClientPublicParamsV2`).
 #[wasm_bindgen]
 pub fn verify_shielded_tx_sync(
     pub_inputs_bytes: &[u8],
@@ -312,14 +325,14 @@ pub fn verify_shielded_tx_sync(
     }
     let pub_inputs = PublicInputs::from_bytes(pub_inputs_bytes.try_into().unwrap())
         .map_err(|e| JsValue::from_str(&format!("invalid pub_inputs: {e:?}")))?;
-    let proof = ClientPqProof::from_bytes(proof_bytes)
+    let proof = ClientPqProofV2::from_bytes(proof_bytes)
         .map_err(|e| JsValue::from_str(&format!("invalid proof encoding: {e:?}")))?;
     PP_CACHE.with(|cell| {
         let borrow = cell.borrow();
         let pp = borrow.as_ref().ok_or_else(|| {
             JsValue::from_str("matrix cache not initialized: call init_matrix_cache(seed) first")
         })?;
-        match verify_client_proof(&pub_inputs, &proof, pp) {
+        match verify_client_proof_v2(&pub_inputs, &proof, pp) {
             Ok(()) => Ok(true),
             Err(_) => Ok(false),
         }
@@ -473,7 +486,7 @@ mod tests {
     #[test]
     fn native_sdk_roundtrip_smoke() {
         let seed = [0x42u8; 32];
-        let pp = ClientPublicParams::from_seed(seed);
+        let pp = ClientPublicParamsV2::from_seed(seed);
         let cp = CircuitParams::from_seed(pp.circuit.seed_32b);
         let in0 = NoteWitness {
             value: 500,
@@ -537,7 +550,7 @@ mod tests {
         let (pub_inputs, _) = wit.compute_public_inputs(&cp).unwrap();
         let wit_json = serde_json::to_string(&wit).unwrap();
         let _: SpendWitness = serde_json::from_str(&wit_json).unwrap();
-        let proof = prove_client_proof(&pp, &pub_inputs, &wit, &[0x99u8; 32]).unwrap();
-        verify_client_proof(&pub_inputs, &proof, &pp).unwrap();
+        let proof = prove_client_proof_v2(&pp, &pub_inputs, &wit, &[0x99u8; 32]).unwrap();
+        verify_client_proof_v2(&pub_inputs, &proof, &pp).unwrap();
     }
 }

@@ -12,11 +12,16 @@
 pub mod fp64;
 pub mod fp64ext2;
 pub mod ntt;
+pub mod ntt256;
 pub mod rq;
+pub mod rq256;
 
 pub use fp64::{Fp64, I_ROOT, MODULUS, OFFSET};
 pub use fp64ext2::Fp64Ext2;
-pub use rq::{Rq, RING_DIM, SINGLE_PASS_LINF_THRESHOLD};
+pub use rq::{RING_DIM, Rq, SINGLE_PASS_LINF_THRESHOLD};
+pub use rq256::{
+    RING_DIM_256, Rq256, Rq256LimbNtt, SINGLE_PASS_256_LINF_THRESHOLD, ShortNtt256,
+};
 
 #[cfg(test)]
 mod tests {
@@ -230,5 +235,173 @@ mod tests {
             assert_eq!(auto, oracle, "auto dispatch mismatch (wide) at pair {idx}");
             assert_eq!(kara, oracle, "karatsuba mismatch at pair {idx}");
         }
+    }
+
+    #[test]
+    fn x256_plus_1_exact_two_factor_irreducibility_mod_p() {
+        // p = 2^64 - 59 === 5 (mod 8) => v_2(p - 1) = 2.
+        // Thus i^2 == -1 mod p exists and is non-square (i^((p-1)/2) == -1 mod p).
+        let i_root = Fp64::from_u64(I_ROOT);
+        let neg_one = Fp64::ZERO.sub(Fp64::ONE);
+        assert_eq!(i_root.sq(), neg_one);
+        assert_eq!(i_root.pow((MODULUS - 1) / 2), neg_one);
+        assert_eq!(i_root.neg().pow((MODULUS - 1) / 2), neg_one);
+
+        // Multiplicative order of any root of X^128 +/- i is 4 * 128 = 512.
+        // X^128 +/- i is irreducible over F_p iff the smallest r >= 1 with 512 | (p^r - 1) is r = 128.
+        let p_mod_512 = MODULUS % 512;
+        let mut pow_p = 1u64;
+        for r in 1..=128 {
+            pow_p = (pow_p * p_mod_512) % 512;
+            if r < 128 {
+                assert_ne!(pow_p, 1, "X^128 +/- i would split at degree {r}!");
+            } else {
+                assert_eq!(pow_p, 1);
+            }
+        }
+        // Hence X^256 + 1 = (X^128 - i)(X^128 + i) has EXACTLY two irreducible degree-128 factors,
+        // and by Lyubashevsky-Seiler every nonzero x with ||x||_inf < sqrt(p/2) (~3.037e9) is invertible.
+    }
+
+    #[test]
+    fn ntt256_roundtrip_and_kernel_parity() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x4E54_5432_3536_5F54);
+        for table in &ntt256::TABLES_256 {
+            for _ in 0..100 {
+                let mut a = [0u32; RING_DIM_256];
+                for slot in &mut a {
+                    *slot = rng.gen_range(0..table.q);
+                }
+                let mut a_simd = a;
+                let mut a_scalar = a;
+
+                ntt256::ntt_forward(&mut a_simd, table);
+                ntt256::scalar::ntt_forward(&mut a_scalar, table);
+                assert_eq!(a_simd, a_scalar, "ntt256 forward kernel mismatch");
+
+                let mut b = [0u32; RING_DIM_256];
+                for slot in &mut b {
+                    *slot = rng.gen_range(0..table.q);
+                }
+                let mut b_simd = b;
+                let mut b_scalar = b;
+                ntt256::ntt_forward(&mut b_simd, table);
+                ntt256::scalar::ntt_forward(&mut b_scalar, table);
+
+                let mut c_simd = [0u32; RING_DIM_256];
+                let mut c_scalar = [0u32; RING_DIM_256];
+                ntt256::pointwise_mont_mul(&mut c_simd, &a_simd, &b_simd, table);
+                ntt256::scalar::pointwise_mont_mul(&mut c_scalar, &a_scalar, &b_scalar, table);
+                assert_eq!(c_simd, c_scalar, "ntt256 pointwise mont mul mismatch");
+
+                ntt256::ntt_inverse_mont(&mut c_simd, table);
+                ntt256::scalar::ntt_inverse_mont(&mut c_scalar, table);
+                assert_eq!(c_simd, c_scalar, "ntt256 inverse mont mismatch");
+
+                // Plain roundtrip check (both SIMD and scalar)
+                let mut rt_simd = a;
+                let mut rt_scalar = a;
+                ntt256::ntt_forward(&mut rt_simd, table);
+                ntt256::ntt_inverse_plain(&mut rt_simd, table);
+                ntt256::scalar::ntt_forward(&mut rt_scalar, table);
+                ntt256::scalar::ntt_inverse_plain(&mut rt_scalar, table);
+                assert_eq!(rt_simd, a);
+                assert_eq!(rt_scalar, a);
+            }
+        }
+    }
+
+    #[test]
+    fn rq256_mul_single_pass_limb_split_sparse_and_cached_dot() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5251_3235_365F_5051);
+
+        // 1. Single-pass short-by-arbitrary (||b||_inf <= 2^20)
+        for idx in 0..400 {
+            let mut a_arr = [Fp64::ZERO; RING_DIM_256];
+            let mut b_arr = [Fp64::ZERO; RING_DIM_256];
+            let mut b_i64 = [0i64; RING_DIM_256];
+            for j in 0..RING_DIM_256 {
+                a_arr[j] = Fp64::from_u64(rng.r#gen());
+                let mag: i64 = rng.gen_range(-(1i64 << 20)..=(1i64 << 20));
+                b_i64[j] = mag;
+                b_arr[j] = Fp64::from_i64(mag);
+            }
+            let a = Rq256::from_coeffs(a_arr);
+            let b = Rq256::from_coeffs(b_arr);
+            let oracle = a.mul_schoolbook_u128(&b);
+            assert_eq!(a.mul_single_pass(&b), oracle, "single-pass mismatch at {idx}");
+            assert_eq!(a.mul_by_short_i64(&b_i64), oracle, "short_i64 mismatch at {idx}");
+            assert_eq!(a.mul(&b), oracle, "auto dispatch mismatch (short) at {idx}");
+            assert_eq!(a.mul_limb_split(&b), oracle, "limb-split mismatch (short) at {idx}");
+        }
+
+        // 2. 2-NTT limb-split (|b| < 2^31) and 3-NTT Karatsuba (full 64-bit x 64-bit)
+        for idx in 0..400 {
+            let mut a_arr = [Fp64::ZERO; RING_DIM_256];
+            let mut b_arr = [Fp64::ZERO; RING_DIM_256];
+            for j in 0..RING_DIM_256 {
+                a_arr[j] = Fp64::from_u64(rng.r#gen());
+                if idx < 200 {
+                    let mag: i64 = rng.gen_range(-((1i64 << 31) - 1)..=(1i64 << 31) - 1);
+                    b_arr[j] = Fp64::from_i64(mag);
+                } else {
+                    b_arr[j] = Fp64::from_u64(rng.r#gen());
+                }
+            }
+            let a = Rq256::from_coeffs(a_arr);
+            let b = Rq256::from_coeffs(b_arr);
+            let oracle = a.mul_schoolbook_u128(&b);
+            assert_eq!(a.mul_limb_split(&b), oracle, "limb-split mismatch at {idx}");
+            assert_eq!(a.mul(&b), oracle, "auto dispatch mismatch (wide) at {idx}");
+            assert_eq!(Rq256::mul_karatsuba_32bit(&a, &b), oracle, "karatsuba mismatch at {idx}");
+        }
+
+        // 3. Sparse weight-32 ternary & monomial rotation
+        for _ in 0..50 {
+            let mut a_arr = [Fp64::ZERO; RING_DIM_256];
+            for j in 0..RING_DIM_256 {
+                a_arr[j] = Fp64::from_u64(rng.r#gen());
+            }
+            let a = Rq256::from_coeffs(a_arr);
+            let shift = rng.gen_range(0..RING_DIM_256);
+            let mut m_arr = [Fp64::ZERO; RING_DIM_256];
+            m_arr[shift] = Fp64::ONE;
+            let mono = Rq256::from_coeffs(m_arr);
+            assert_eq!(a.mul_monomial(shift, 1), a.mul_schoolbook_u128(&mono));
+            assert_eq!(a.mul_monomial(shift, -1), a.mul_schoolbook_u128(&mono).neg());
+
+            let mut pos = [0u8; 16];
+            let mut neg = [0u8; 16];
+            let mut t_arr = [Fp64::ZERO; RING_DIM_256];
+            for k in 0..16 {
+                let p_idx = (k * 16 + rng.gen_range(0..8)) as u8;
+                let n_idx = (k * 16 + 8 + rng.gen_range(0..8)) as u8;
+                pos[k] = p_idx;
+                neg[k] = n_idx;
+                t_arr[p_idx as usize] = Fp64::ONE;
+                t_arr[n_idx as usize] = Fp64::ONE.neg();
+            }
+            let t_rq = Rq256::from_coeffs(t_arr);
+            assert_eq!(a.mul_sparse_ternary(&pos, &neg), a.mul_schoolbook_u128(&t_rq));
+        }
+
+        // 4. Cached limb NTT dot product over 8 rings (matching outer ZK ell = 8)
+        let mut row_rq = [Rq256::ZERO; 8];
+        let mut row_ntt = [Rq256LimbNtt::from_rq256(&Rq256::ZERO); 8];
+        let mut y_ntt = [ShortNtt256::from_i64_slice(&[0i64; RING_DIM_256]); 8];
+        let mut expected = Rq256::ZERO;
+        for c in 0..8 {
+            let mut a_arr = [Fp64::ZERO; RING_DIM_256];
+            let mut y_i64 = [0i64; RING_DIM_256];
+            for j in 0..RING_DIM_256 {
+                a_arr[j] = Fp64::from_u64(rng.r#gen());
+                y_i64[j] = rng.gen_range(-2_000_000i64..=2_000_000i64);
+            }
+            row_rq[c] = Rq256::from_coeffs(a_arr);
+            row_ntt[c] = Rq256LimbNtt::from_rq256(&row_rq[c]);
+            y_ntt[c] = ShortNtt256::from_i64_slice(&y_i64);
+            expected = expected.add(&row_rq[c].mul_schoolbook_u128(&Rq256::from_i64_slice(&y_i64)));
+        }
+        assert_eq!(Rq256LimbNtt::dot_short(&row_ntt, &y_ntt), expected);
     }
 }

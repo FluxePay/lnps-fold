@@ -26,6 +26,51 @@ use pq_wire::{
     compute_z_digest,
 };
 use std::path::Path;
+use std::sync::OnceLock;
+
+struct M1GoldenFixture {
+    json: serde_json::Value,
+    pp: ClientPublicParams,
+    bin_bytes: Vec<u8>,
+    bin_proof: ClientPqProof,
+    spend_pub: PublicInputs,
+    spend_proof_bytes: Vec<u8>,
+    spend_proof: ClientPqProof,
+}
+
+fn shared_m1_golden() -> &'static M1GoldenFixture {
+    static FIXTURE: OnceLock<M1GoldenFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../golden_fixtures");
+        let json_raw = std::fs::read_to_string(dir.join("spend_circuit_v1.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
+        let pp_seed: [u8; 32] = from_hex(json["pp_seed_hex"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+        let pp = ClientPublicParams::from_seed(pp_seed);
+
+        let bin_bytes = std::fs::read(dir.join("client_proof_v1.bin")).unwrap();
+        let bin_proof = ClientPqProof::from_bytes(&bin_bytes).unwrap();
+
+        let spend_pub_bytes: [u8; 168] =
+            from_hex(json["spend_fixture"]["pub_inputs_hex"].as_str().unwrap())
+                .try_into()
+                .unwrap();
+        let spend_pub = PublicInputs::from_bytes(&spend_pub_bytes).unwrap();
+        let spend_proof_bytes = from_hex(json["spend_fixture"]["proof_hex"].as_str().unwrap());
+        let spend_proof = ClientPqProof::from_bytes(&spend_proof_bytes).unwrap();
+
+        M1GoldenFixture {
+            json,
+            pp,
+            bin_bytes,
+            bin_proof,
+            spend_pub,
+            spend_proof_bytes,
+            spend_proof,
+        }
+    })
+}
 
 fn from_hex(s: &str) -> Vec<u8> {
     assert_eq!(s.len() % 2, 0);
@@ -117,9 +162,9 @@ fn build_test_spend(pp: &ClientPublicParams, tag: u8) -> (SpendWitness, PublicIn
 
 #[test]
 fn m1_golden_fixtures_decode_and_verify() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../golden_fixtures");
-    let json_raw = std::fs::read_to_string(dir.join("spend_circuit_v1.json")).unwrap();
-    let v: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
+    let fx = shared_m1_golden();
+    let v = &fx.json;
+    let pp = &fx.pp;
 
     assert_eq!(v["version"].as_u64().unwrap(), 1);
     assert_eq!(
@@ -143,49 +188,36 @@ fn m1_golden_fixtures_decode_and_verify() {
         MAX_CLIENT_PROOF_BYTES
     );
 
-    let pp_seed: [u8; 32] = from_hex(v["pp_seed_hex"].as_str().unwrap())
-        .try_into()
-        .unwrap();
-    let pp = ClientPublicParams::from_seed(pp_seed);
-
     // 1. DUMMY_NOOP_PROOF (`client_proof_v1.bin`)
-    let bin_bytes = std::fs::read(dir.join("client_proof_v1.bin")).unwrap();
     let dummy_len = v["dummy_noop_fixture"]["proof_bytes_len"].as_u64().unwrap() as usize;
-    assert_eq!(bin_bytes.len(), dummy_len);
+    assert_eq!(fx.bin_bytes.len(), dummy_len);
     assert!(
-        bin_bytes.len() <= MAX_CLIENT_PROOF_BYTES,
+        fx.bin_bytes.len() <= MAX_CLIENT_PROOF_BYTES,
         "dummy proof {} B > max {} B",
-        bin_bytes.len(),
+        fx.bin_bytes.len(),
         MAX_CLIENT_PROOF_BYTES
     );
-    let bin_proof = ClientPqProof::from_bytes(&bin_bytes).unwrap();
-    verify_client_proof(&DUMMY_NOOP_PUB, &bin_proof, &pp).unwrap();
+    verify_client_proof(&DUMMY_NOOP_PUB, &fx.bin_proof, pp).unwrap();
 
     // 2. Spend fixture
-    let spend_pub_bytes: [u8; 168] = from_hex(v["spend_fixture"]["pub_inputs_hex"].as_str().unwrap())
-        .try_into()
-        .unwrap();
-    let spend_pub = PublicInputs::from_bytes(&spend_pub_bytes).unwrap();
-    let spend_proof_bytes = from_hex(v["spend_fixture"]["proof_hex"].as_str().unwrap());
     let spend_len = v["spend_fixture"]["proof_bytes_len"].as_u64().unwrap() as usize;
-    assert_eq!(spend_proof_bytes.len(), spend_len);
-    assert!(spend_proof_bytes.len() <= MAX_CLIENT_PROOF_BYTES);
-    let spend_proof = ClientPqProof::from_bytes(&spend_proof_bytes).unwrap();
-    verify_client_proof(&spend_pub, &spend_proof, &pp).unwrap();
+    assert_eq!(fx.spend_proof_bytes.len(), spend_len);
+    assert!(fx.spend_proof_bytes.len() <= MAX_CLIENT_PROOF_BYTES);
+    verify_client_proof(&fx.spend_pub, &fx.spend_proof, pp).unwrap();
 
     // 3. Fresh independent spend prove + verify
-    let (wit, pub_inputs) = build_test_spend(&pp, 0x3A);
+    let (wit, pub_inputs) = build_test_spend(pp, 0x3A);
     let t0 = std::time::Instant::now();
-    let fresh_proof = prove_client_proof(&pp, &pub_inputs, &wit, &[0x9Cu8; 32]).unwrap();
+    let fresh_proof = prove_client_proof(pp, &pub_inputs, &wit, &[0x9Cu8; 32]).unwrap();
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let fresh_bytes = fresh_proof.to_bytes().unwrap();
     assert!(fresh_bytes.len() <= MAX_CLIENT_PROOF_BYTES);
-    verify_client_proof(&pub_inputs, &fresh_proof, &pp).unwrap();
+    verify_client_proof(&pub_inputs, &fresh_proof, pp).unwrap();
 
     println!(
         "M1 ClientPqProof sizes: golden_spend={} B, golden_dummy={} B, fresh_spend={} B (contract_max={} B, prove_time={prove_ms:.1} ms)",
-        spend_proof_bytes.len(),
-        bin_bytes.len(),
+        fx.spend_proof_bytes.len(),
+        fx.bin_bytes.len(),
         fresh_bytes.len(),
         MAX_CLIENT_PROOF_BYTES
     );
@@ -193,69 +225,59 @@ fn m1_golden_fixtures_decode_and_verify() {
 
 #[test]
 fn m1_adversarial_tamper_suite() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../golden_fixtures");
-    let json_raw = std::fs::read_to_string(dir.join("spend_circuit_v1.json")).unwrap();
-    let v: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
-    let pp_seed: [u8; 32] = from_hex(v["pp_seed_hex"].as_str().unwrap())
-        .try_into()
-        .unwrap();
-    let pp = ClientPublicParams::from_seed(pp_seed);
-
-    let spend_pub_bytes: [u8; 168] = from_hex(v["spend_fixture"]["pub_inputs_hex"].as_str().unwrap())
-        .try_into()
-        .unwrap();
-    let spend_pub = PublicInputs::from_bytes(&spend_pub_bytes).unwrap();
-    let spend_proof_bytes = from_hex(v["spend_fixture"]["proof_hex"].as_str().unwrap());
-    let spend_proof = ClientPqProof::from_bytes(&spend_proof_bytes).unwrap();
-    verify_client_proof(&spend_pub, &spend_proof, &pp).unwrap();
+    let fx = shared_m1_golden();
+    let pp = &fx.pp;
+    let spend_pub = fx.spend_pub;
+    let spend_proof = &fx.spend_proof;
+    verify_client_proof(&spend_pub, spend_proof, pp).unwrap();
 
     // 1. Mutated pub_inputs (fee, merkle_root, nullifier_0, out_commitment_1)
     let mut bad_fee = spend_pub;
     bad_fee.fee += 1;
-    assert!(verify_client_proof(&bad_fee, &spend_proof, &pp).is_err());
+    assert!(verify_client_proof(&bad_fee, spend_proof, pp).is_err());
 
     let mut bad_root = spend_pub;
     bad_root.merkle_root[0] ^= 0x80;
-    assert!(verify_client_proof(&bad_root, &spend_proof, &pp).is_err());
+    assert!(verify_client_proof(&bad_root, spend_proof, pp).is_err());
 
     let mut bad_nf = spend_pub;
     bad_nf.nullifier_0[15] ^= 0x01;
-    assert!(verify_client_proof(&bad_nf, &spend_proof, &pp).is_err());
+    assert!(verify_client_proof(&bad_nf, spend_proof, pp).is_err());
 
     let mut bad_cm = spend_pub;
     bad_cm.out_commitment_1[31] ^= 0x01;
-    assert!(verify_client_proof(&bad_cm, &spend_proof, &pp).is_err());
+    assert!(verify_client_proof(&bad_cm, spend_proof, pp).is_err());
 
     // 2. Tampered h_lat (bit flip + non-canonical u64 >= MODULUS)
     let mut bad_hlat = spend_proof.clone();
     bad_hlat.h_lat[0] ^= 1;
     assert_eq!(
-        verify_client_proof(&spend_pub, &bad_hlat, &pp),
+        verify_client_proof(&spend_pub, &bad_hlat, pp),
         Err(ClientVerifyError::InvalidStage1Hash)
     );
     let mut noncanon_hlat = spend_proof.clone();
     noncanon_hlat.h_lat[0..8].copy_from_slice(&pq_ring::MODULUS.to_le_bytes());
-    assert!(verify_client_proof(&spend_pub, &noncanon_hlat, &pp).is_err());
+    assert!(verify_client_proof(&spend_pub, &noncanon_hlat, pp).is_err());
 
     // 3. Tampered z_digest
     let mut bad_zd = spend_proof.clone();
     bad_zd.z_digest[0] ^= 1;
     assert_eq!(
-        verify_client_proof(&spend_pub, &bad_zd, &pp),
+        verify_client_proof(&spend_pub, &bad_zd, pp),
         Err(ClientVerifyError::InvalidZDigest)
     );
 
     // 4. Tampered fold_proof inside body[0..FoldProof::EXPECTED_BYTES]
     let mut bad_fold = spend_proof.clone();
     bad_fold.body[FoldProof::EXPECTED_BYTES / 2] ^= 0x40;
-    assert!(verify_client_proof(&spend_pub, &bad_fold, &pp).is_err());
+    assert!(verify_client_proof(&spend_pub, &bad_fold, pp).is_err());
 
     // 5. Tampered z_i Golomb-Rice payload & explicit norm overflow (||z_i||_inf = B_Z_INF + 1, and L2 overflow)
     let fixed_prefix_len = FoldProof::EXPECTED_BYTES + N_ZK_RQ * 64 * 8 + 63 * 16;
     let mut bad_z_bit = spend_proof.clone();
     let tail_idx = bad_z_bit.body.len() - 4;
     bad_z_bit.body[tail_idx] ^= 0x01;
-    assert!(verify_client_proof(&spend_pub, &bad_z_bit, &pp).is_err());
+    assert!(verify_client_proof(&spend_pub, &bad_z_bit, pp).is_err());
 
     // 5a. Norm overflow: z_ints[0] = B_Z_INF + 1 with valid Golomb-Rice & matching z_digest
     let mut over_inf = vec![0i64; M_ACC_COEFFS];
@@ -267,7 +289,7 @@ fn m1_adversarial_tamper_suite() {
     over_inf_proof.body.extend_from_slice(&over_inf_enc);
     over_inf_proof.z_digest = compute_z_digest(&over_inf_fp);
     assert_eq!(
-        verify_client_proof(&spend_pub, &over_inf_proof, &pp),
+        verify_client_proof(&spend_pub, &over_inf_proof, pp),
         Err(ClientVerifyError::NormBoundExceeded)
     );
 
@@ -293,24 +315,24 @@ fn m1_adversarial_tamper_suite() {
         .sum();
     assert!(l2_sq > B_Z_L2_SQ);
     assert_eq!(
-        verify_client_proof(&spend_pub, &over_l2_proof, &pp),
+        verify_client_proof(&spend_pub, &over_l2_proof, pp),
         Err(ClientVerifyError::NormBoundExceeded)
     );
 
     // 6. Wrong seed_32b
     let wrong_pp = ClientPublicParams::from_seed([0x99u8; 32]);
-    assert!(verify_client_proof(&spend_pub, &spend_proof, &wrong_pp).is_err());
+    assert!(verify_client_proof(&spend_pub, spend_proof, &wrong_pp).is_err());
 
     // 7. Unsupported version & oversized proof
     let mut bad_ver = spend_proof.clone();
     bad_ver.version = 2;
-    assert!(verify_client_proof(&spend_pub, &bad_ver, &pp).is_err());
+    assert!(verify_client_proof(&spend_pub, &bad_ver, pp).is_err());
 
     let mut oversized = spend_proof.clone();
     oversized
         .body
         .resize(MAX_CLIENT_PROOF_BYTES - H_LAT_BYTES, 0);
-    assert!(verify_client_proof(&spend_pub, &oversized, &pp).is_err());
+    assert!(verify_client_proof(&spend_pub, &oversized, pp).is_err());
 }
 
 #[test]

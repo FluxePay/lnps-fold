@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+pub mod v2;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use pq_ring::{Fp64, Fp64Ext2, Rq};

@@ -8,6 +8,10 @@
 
 extern crate alloc;
 
+pub mod poseidon2;
+pub mod shake256;
+pub mod v2;
+
 use alloc::vec::Vec;
 use pq_ring::{Fp64, Fp64Ext2, MODULUS};
 use serde::{Deserialize, Serialize};
@@ -651,7 +655,7 @@ mod tests {
     fn fs_ternary_challenge_has_fixed_weight_and_is_deterministic() {
         let mut h_lat = [0u8; H_LAT_BYTES];
         for i in 0..H_LAT_COEFFS {
-            let v = Fp64::from_u64((i as u64 + 1) * 0x1234_5678_9ABC_DEF0);
+            let v = Fp64::from_u64((i as u64 + 1).wrapping_mul(0x1234_5678_9ABC_DEF0));
             h_lat[i * 8..(i + 1) * 8].copy_from_slice(&v.to_u64().to_le_bytes());
         }
         let (h_fs, c) = derive_fs_challenge(&DUMMY_NOOP_PUB, &h_lat);

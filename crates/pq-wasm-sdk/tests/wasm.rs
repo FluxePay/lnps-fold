@@ -1,14 +1,15 @@
 #![cfg(target_arch = "wasm32")]
 
 use js_sys::{Date, Uint8Array};
-use pq_lnps_zk::ClientPublicParams;
+use pq_lnps_zk::v2::ClientPublicParamsV2;
 use pq_ring::Fp64;
 use pq_spend_circuit::{MerklePath, NoteWitness, SpendWitness};
 use pq_wasm_sdk::{
     init_matrix_cache, prove_shielded_tx, verify_shielded_tx_sync, wasm_linear_memory_bytes,
-    wasm_peak_heap_bytes, wasm_reset_peak_heap,
+    wasm_peak_heap_bytes, wasm_protocol_version, wasm_reset_peak_heap,
 };
-use pq_wire::{DUMMY_NOOP_PUB, MAX_CLIENT_PROOF_BYTES};
+use pq_wire::DUMMY_NOOP_PUB;
+use pq_wire::v2::{MAX_CLIENT_PROOF_V2_BYTES, PROTOCOL_VERSION_V2};
 use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::*;
 
@@ -16,12 +17,13 @@ wasm_bindgen_test_configure!(run_in_node_experimental);
 
 #[wasm_bindgen_test]
 async fn wasm_init_cache_prove_verify_and_measure_heap_and_latency() {
+    assert_eq!(wasm_protocol_version(), PROTOCOL_VERSION_V2);
     let seed = [0x77u8; 32];
     let _ = JsFuture::from(init_matrix_cache(&seed)).await.unwrap();
-    wasm_reset_peak_heap();
 
     // Build genuine 2-in-2-out spend witness matching CircuitParams derived from seed
-    let pp_c = ClientPublicParams::from_seed(seed).circuit;
+    let pp_c = ClientPublicParamsV2::from_seed(seed).circuit;
+    wasm_reset_peak_heap();
     let in0 = NoteWitness {
         value: 1_000_000,
         asset_id: 7,
@@ -102,11 +104,12 @@ async fn wasm_init_cache_prove_verify_and_measure_heap_and_latency() {
     proof_u8.copy_to(&mut proof_bytes);
 
     assert!(
-        proof_bytes.len() <= MAX_CLIENT_PROOF_BYTES,
-        "WASM proof size {} > {}",
+        proof_bytes.len() <= MAX_CLIENT_PROOF_V2_BYTES,
+        "WASM v2 proof size {} > {}",
         proof_bytes.len(),
-        MAX_CLIENT_PROOF_BYTES
+        MAX_CLIENT_PROOF_V2_BYTES
     );
+    assert_eq!(proof_bytes[0], PROTOCOL_VERSION_V2);
     assert!(verify_shielded_tx_sync(&pub_bytes, &proof_bytes).unwrap());
 
     // Tampered public inputs must verify false
@@ -128,7 +131,8 @@ async fn wasm_init_cache_prove_verify_and_measure_heap_and_latency() {
     let dummy_u8 = Uint8Array::new(&dummy_js);
     let mut dummy_bytes = vec![0u8; dummy_u8.length() as usize];
     dummy_u8.copy_to(&mut dummy_bytes);
-    assert!(dummy_bytes.len() <= MAX_CLIENT_PROOF_BYTES);
+    assert!(dummy_bytes.len() <= MAX_CLIENT_PROOF_V2_BYTES);
+    assert_eq!(dummy_bytes[0], PROTOCOL_VERSION_V2);
     assert!(verify_shielded_tx_sync(&dummy_pub_bytes, &dummy_bytes).unwrap());
 
     let peak_heap = wasm_peak_heap_bytes();

@@ -3,14 +3,15 @@
 //! Independent Milestone 1 black-box WASM acceptance tests for `pq-wasm-sdk`.
 
 use js_sys::{Date, Uint8Array};
-use pq_lnps_zk::ClientPublicParams;
+use pq_lnps_zk::v2::ClientPublicParamsV2;
 use pq_ring::Fp64;
 use pq_spend_circuit::{HASH_FP_ELEMS, MERKLE_DEPTH, MerklePath, NoteWitness, SpendWitness};
 use pq_wasm_sdk::{
     init_matrix_cache, prove_shielded_tx, verify_shielded_tx_sync, wasm_linear_memory_bytes,
-    wasm_peak_heap_bytes, wasm_reset_peak_heap,
+    wasm_peak_heap_bytes, wasm_protocol_version, wasm_reset_peak_heap,
 };
-use pq_wire::{DUMMY_NOOP_PUB, MAX_CLIENT_PROOF_BYTES};
+use pq_wire::DUMMY_NOOP_PUB;
+use pq_wire::v2::{MAX_CLIENT_PROOF_V2_BYTES, PROTOCOL_VERSION_V2};
 use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::*;
 
@@ -18,14 +19,14 @@ wasm_bindgen_test_configure!(run_in_node_experimental);
 
 #[wasm_bindgen_test]
 async fn m1_wasm_blackbox_prove_verify_tamper_and_heap() {
+    assert_eq!(wasm_protocol_version(), PROTOCOL_VERSION_V2);
     let seed = [0x42u8; 32];
     let key1 = JsFuture::from(init_matrix_cache(&seed)).await.unwrap();
     let key2 = JsFuture::from(init_matrix_cache(&seed)).await.unwrap();
     assert_eq!(key1.as_string(), key2.as_string());
 
+    let pp_c = ClientPublicParamsV2::from_seed(seed).circuit;
     wasm_reset_peak_heap();
-
-    let pp_c = ClientPublicParams::from_seed(seed).circuit;
     let in0 = NoteWitness {
         value: 2_000_000,
         asset_id: 9,
@@ -105,17 +106,27 @@ async fn m1_wasm_blackbox_prove_verify_tamper_and_heap() {
     let mut proof_bytes = vec![0u8; proof_u8.length() as usize];
     proof_u8.copy_to(&mut proof_bytes);
 
-    assert!(proof_bytes.len() <= MAX_CLIENT_PROOF_BYTES);
+    assert!(proof_bytes.len() <= MAX_CLIENT_PROOF_V2_BYTES);
+    assert_eq!(proof_bytes[0], PROTOCOL_VERSION_V2);
     assert!(verify_shielded_tx_sync(&pub_bytes, &proof_bytes).unwrap());
 
-    // Tamper pub_inputs, h_lat, z_digest, and body
+    // Tamper pub_inputs, header flags, digests, z_s, and u_hints
     let mut bad_pub = pub_bytes;
     bad_pub[160] ^= 1;
     assert!(!verify_shielded_tx_sync(&bad_pub, &proof_bytes).unwrap());
 
-    let mut bad_hlat = proof_bytes.clone();
-    bad_hlat[1] ^= 1;
-    assert!(!verify_shielded_tx_sync(&pub_bytes, &bad_hlat).unwrap());
+    let mut bad_flags = proof_bytes.clone();
+    bad_flags[1] ^= 1;
+    assert!(verify_shielded_tx_sync(&pub_bytes, &bad_flags).is_err());
+
+    let mut bad_digests = proof_bytes.clone();
+    bad_digests[20] ^= 1;
+    assert!(!verify_shielded_tx_sync(&pub_bytes, &bad_digests).unwrap());
+
+    let mut bad_zs = proof_bytes.clone();
+    let zs_idx = bad_zs.len() - 500;
+    bad_zs[zs_idx] ^= 1;
+    assert!(!verify_shielded_tx_sync(&pub_bytes, &bad_zs).unwrap());
 
     let mut bad_body = proof_bytes.clone();
     let last = bad_body.len() - 4;
@@ -136,7 +147,8 @@ async fn m1_wasm_blackbox_prove_verify_tamper_and_heap() {
     let dummy_u8 = Uint8Array::new(&dummy_js);
     let mut dummy_bytes = vec![0u8; dummy_u8.length() as usize];
     dummy_u8.copy_to(&mut dummy_bytes);
-    assert!(dummy_bytes.len() <= MAX_CLIENT_PROOF_BYTES);
+    assert!(dummy_bytes.len() <= MAX_CLIENT_PROOF_V2_BYTES);
+    assert_eq!(dummy_bytes[0], PROTOCOL_VERSION_V2);
     assert!(verify_shielded_tx_sync(&dummy_pub_bytes, &dummy_bytes).unwrap());
 
     let peak_heap = wasm_peak_heap_bytes();

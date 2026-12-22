@@ -16,6 +16,10 @@
 
 extern crate alloc;
 
+pub mod quantize;
+pub mod transport;
+pub mod v2;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use pq_fold::{
@@ -406,14 +410,26 @@ impl LnpsParams {
 
 const Q60_SHIFT: u32 = 60;
 const Q60_ONE: u128 = 1u128 << Q60_SHIFT;
-const LN2_Q60: u128 = 799_142_926_944_731_520;
-const INV_LN2_Q60: u128 = 1_663_308_058_398_234_624;
+const LN2_Q60: u128 = 799_144_290_325_165_979;
+const INV_LN2_Q60: u128 = 1_663_314_137_230_540_311;
+
+#[inline(always)]
+const fn mul_q60_u128(a: u128, b: u128) -> u128 {
+    let a_hi = a >> 30;
+    let a_lo = a & ((1u128 << 30) - 1);
+    let b_hi = b >> 30;
+    let b_lo = b & ((1u128 << 30) - 1);
+    let p_hi = a_hi * b_hi;
+    let p_mid = a_hi * b_lo + a_lo * b_hi;
+    let p_lo = a_lo * b_lo;
+    p_hi + (p_mid >> 30) + (p_lo >> 60)
+}
 
 /// Constant-time `exp(-x)` for `x >= 0` in Q60. Zero secret-dependent branches or divisions!
 #[inline]
 pub fn exp_neg_ct(x_q60: u128) -> u128 {
-    // Reciprocals floor((2^60 + n - 1) / n) for n = 1..=16 (or exact round) in Q60
-    const INV_N_Q60: [u128; 17] = [
+    // Reciprocals round(2^60 / n) for n = 1..=18 in Q60
+    const INV_N_Q60: [u128; 19] = [
         0,
         1u128 << 60,
         (1u128 << 60) / 2,
@@ -431,6 +447,8 @@ pub fn exp_neg_ct(x_q60: u128) -> u128 {
         (1u128 << 60) / 14,
         (1u128 << 60) / 15,
         (1u128 << 60) / 16,
+        (1u128 << 60) / 17,
+        (1u128 << 60) / 18,
     ];
 
     let saturated = ((x_q60 >= (64u128 << Q60_SHIFT)) as u128).wrapping_neg();
@@ -443,10 +461,10 @@ pub fn exp_neg_ct(x_q60: u128) -> u128 {
     let k = k + ((ge_ln2 & 1) as u32);
 
     let mut acc: u128 = Q60_ONE;
-    let mut n = 16usize;
+    let mut n = 18usize;
     while n >= 1 {
-        let prod = ((f >> 10) * (acc >> 10)) >> 40;
-        let div = ((prod >> 15) * (INV_N_Q60[n] >> 15)) >> 30;
+        let prod = mul_q60_u128(f, acc);
+        let div = mul_q60_u128(prod, INV_N_Q60[n]);
         acc = Q60_ONE.saturating_sub(div);
         n -= 1;
     }
@@ -463,15 +481,17 @@ pub fn exp_neg_ct(x_q60: u128) -> u128 {
 
 struct GaussianCdt {
     cdf: [u64; CDT_BUCKETS],
+    step_log2: u32,
 }
 
 impl GaussianCdt {
-    fn build(sigma: i64) -> Self {
+    fn build(sigma: i64, step_log2: u32) -> Self {
+        let step = 1u128 << step_log2;
         let two_sigma2 = 2u128 * (sigma as u128) * (sigma as u128);
         let mut weights = [0u128; CDT_BUCKETS];
         let mut sum = 0u128;
         for q in 0..CDT_BUCKETS {
-            let x = (q as u128) * (CDT_STEP as u128);
+            let x = (q as u128) * step;
             let arg_q60 = ((x * x) << Q60_SHIFT) / two_sigma2;
             let w = exp_neg_ct(arg_q60);
             weights[q] = w;
@@ -488,7 +508,7 @@ impl GaussianCdt {
                 cdf[q] = scaled.min(u64::MAX as u128) as u64;
             }
         }
-        Self { cdf }
+        Self { cdf, step_log2 }
     }
 
     #[inline]
@@ -545,24 +565,30 @@ pub struct DiscreteGaussianSampler {
 
 impl DiscreteGaussianSampler {
     pub fn new() -> Self {
+        Self::with_sigma(GAUSS_SIGMA, CDT_STEP_LOG2)
+    }
+
+    pub fn with_sigma(sigma: i64, step_log2: u32) -> Self {
         Self {
-            cdt: GaussianCdt::build(GAUSS_SIGMA),
-            two_sigma2: 2u128 * (GAUSS_SIGMA as u128) * (GAUSS_SIGMA as u128),
+            cdt: GaussianCdt::build(sigma, step_log2),
+            two_sigma2: 2u128 * (sigma as u128) * (sigma as u128),
         }
     }
 
     #[inline]
     pub fn sample_scalar_ct(&self, rng: &mut SamplerRng) -> i64 {
+        let step = 1u128 << self.cdt.step_log2;
+        let step_mask = (1u64 << self.cdt.step_log2) - 1;
         loop {
             let u_cdt = rng.next_u64();
             let u_off_sign = rng.next_u64();
             let u_acc = rng.next_u64();
 
             let q = self.cdt.sample_bucket_ct(u_cdt) as u128;
-            let r = (u_off_sign & ((CDT_STEP as u64 - 1) as u64)) as u128;
+            let r = (u_off_sign & step_mask) as u128;
             let sign_bit = ((u_off_sign >> 63) & 1) as u8;
 
-            let qk = q * (CDT_STEP as u128);
+            let qk = q * step;
             let diff = 2u128 * qk * r + r * r;
             let arg_q60 = (diff << Q60_SHIFT) / self.two_sigma2;
             let prob_q60 = exp_neg_ct(arg_q60);
