@@ -1,7 +1,39 @@
 //! Portable constant-time scalar negacyclic NTT kernel ($N = 256$, $q < 2^{31}$).
 
 use super::{N256, PrimeNtt256Table};
-pub use crate::ntt::scalar::{add_mod, mont_mul, mul_shoup, sub_mod};
+#[inline(always)]
+pub const fn add_mod(a: u32, b: u32, q: u32) -> u32 {
+    let s = a.wrapping_add(b);
+    let (d, borrow) = s.overflowing_sub(q);
+    let mask = 0u32.wrapping_sub(borrow as u32);
+    (s & mask) | (d & !mask)
+}
+
+#[inline(always)]
+pub const fn sub_mod(a: u32, b: u32, q: u32) -> u32 {
+    let (d, borrow) = a.overflowing_sub(b);
+    let mask = 0u32.wrapping_sub(borrow as u32);
+    d.wrapping_add(q & mask)
+}
+
+#[inline(always)]
+pub const fn mul_shoup(a: u32, w: u32, w_shoup: u32, q: u32) -> u32 {
+    let q_approx = (((a as u64) * (w_shoup as u64)) >> 32) as u32;
+    let res = a.wrapping_mul(w).wrapping_sub(q_approx.wrapping_mul(q));
+    let (d, borrow) = res.overflowing_sub(q);
+    let mask = 0u32.wrapping_sub(borrow as u32);
+    (res & mask) | (d & !mask)
+}
+
+#[inline(always)]
+pub const fn mont_mul(a: u32, b: u32, q: u32, q_inv_neg: u32) -> u32 {
+    let t = (a as u64) * (b as u64);
+    let m = (t as u32).wrapping_mul(q_inv_neg);
+    let u = ((t + (m as u64) * (q as u64)) >> 32) as u32;
+    let (d, borrow) = u.overflowing_sub(q);
+    let mask = 0u32.wrapping_sub(borrow as u32);
+    (u & mask) | (d & !mask)
+}
 
 pub fn ntt_forward(a: &mut [u32; N256], table: &PrimeNtt256Table) {
     let q = table.q;

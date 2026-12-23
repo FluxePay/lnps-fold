@@ -1,6 +1,8 @@
-//! `pq-wire`: Canonical `no_std` (`alloc`) wire formats, 2-stage `BLAKE3` Fiat-Shamir
-//! transcript, 62-bit $W_w$ slot packing, dual-point link derivation, and
-//! `DUMMY_NOOP_PUB` constants for `SPEC-PQ-FLUXE-AGG`.
+//! `pq-wire`: Canonical `no_std` (`alloc`) wire formats (`<= 65 KiB` typical with Golomb-Rice
+//! `k = 15` coding on `z_s`, `K1 = 4`, `K2 = 4`, `m_s = 32` rings / `8,192` scalars),
+//! `A_ring` binary Ring-SIS pre-hash, 4-permutation `SHAKE256` client Fiat-Shamir,
+//! `Fold255` challenge bijection, `Poseidon2-Q64` (`t=24, rate=20`), Stage-B public batch
+//! digest `D_pub`, and `DUMMY_NOOP_PUB` constants.
 //!
 //! Zero server dependencies.
 
@@ -10,54 +12,84 @@ extern crate alloc;
 
 pub mod poseidon2;
 pub mod shake256;
-pub mod v2;
-pub mod v3;
 
+use alloc::vec;
 use alloc::vec::Vec;
-use pq_ring::{Fp64, Fp64Ext2, MODULUS};
+use pq_ring::{Fp64, Fp64Ext2, MODULUS, RING_DIM_256};
 use serde::{Deserialize, Serialize};
+
+use crate::shake256::Shake256;
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const BATCH_SIZE: usize = 65_536;
-pub const WORDS_PER_SLOT: usize = 128;
-pub const TOTAL_W_WORDS: usize = BATCH_SIZE * WORDS_PER_SLOT; // 2^23 = 8,388,608
-pub const W_LIMB_BITS: usize = 62;
-pub const W_LIMB_MASK: u64 = (1u64 << W_LIMB_BITS) - 1;
-
-pub const H_LAT_COEFFS: usize = 32;
-pub const H_LAT_BYTES: usize = H_LAT_COEFFS * 8; // 256 B
 pub const PUBLIC_INPUTS_BYTES: usize = 168;
-pub const CHALLENGE_TRITS: usize = 64;
-pub const CHALLENGE_BYTES: usize = 16; // 64 * 2 bits
-pub const CHALLENGE_HAMMING_WEIGHT: usize = 24;
-pub const Z_DIGEST_BYTES: usize = 32;
-pub const MAX_CLIENT_PROOF_BYTES: usize = 36 * 1024; // 36 KiB
 
-/// Word layout inside each 128-word slot $W[128 i .. 128(i+1)]$:
-pub const SLOT_WORD_HEADER: usize = 0;
-pub const SLOT_WORD_PUB_START: usize = 1;
-pub const SLOT_WORD_PUB_LEN: usize = 22; // ceil(168*8 / 62) = 22
-pub const SLOT_WORD_HLAT_START: usize = 23;
-pub const SLOT_WORD_HLAT_LEN: usize = 34; // ceil(256*8 / 62) = 34
-pub const SLOT_WORD_CHAL_START: usize = 57;
-pub const SLOT_WORD_CHAL_LEN: usize = 3; // ceil(64*2 / 62) = 3
-pub const SLOT_WORD_ZDIGEST_START: usize = 60;
-pub const SLOT_WORD_ZDIGEST_LEN: usize = 5; // ceil(32*8 / 62) = 5
-pub const SLOT_K_ACTIVE: usize = 65; // 1 + 22 + 34 + 3 + 5 = 65; words 65..128 are 0
+pub const FLAG_ZS_RAW: u8 = 0x01;
+pub const MAX_CLIENT_PROOF_BYTES: usize = 81_920; // 80 KiB hard ceiling (~64.2 KiB typical)
 
-pub const DOMAIN_AFS: &[u8] = b"FLUXE-PQ-AFS-V1";
-pub const DOMAIN_FS: &[u8] = b"FLUXE-PQ-FS-V1";
-pub const DOMAIN_CHAL: &[u8] = b"FLUXE-PQ-CHAL-V1";
-pub const DOMAIN_ZDIGEST: &[u8] = b"FLUXE-PQ-ZDIGEST-V1";
-pub const DOMAIN_LINK: &[u8] = b"FLUXE-PQ-LINK-V1";
+// Client FS, A_ring, and Stage-B public digest domain separation tags
+pub const DOMAIN_FS: &[u8; 16] = b"FLUXE-PQ-FS-V3\0\0";
+pub const DOMAIN_ARING: &[u8] = b"FLUXE-PQ-ARING-V3";
+pub const DOMAIN_PUB: &[u8; 16] = b"FLUXE-PQ-PUB-V3\0";
+
+pub const H_U_COEFFS: usize = 28; // 28 Fp64 = 224 B (162.445b PQ SIS)
+pub const H_U_BYTES: usize = H_U_COEFFS * 8; // 224 B
+pub const H_FOLD_COEFFS: usize = 4; // 4 Fp64 = 32 B
+pub const H_FOLD_BYTES: usize = H_FOLD_COEFFS * 8; // 32 B
+pub const FS_MSG_BYTES: usize = 16 + PUBLIC_INPUTS_BYTES + H_U_BYTES + H_FOLD_BYTES; // 440 B -> 4 Keccak perms
+
+pub const ARING_BASE_LEN: usize = 65_536;
+pub const U_LABEL_COEFFS: usize = 512; // 2 * 256
+pub const U_LABEL_BITS: usize = 45; // L = 2^45
+pub const U_LABEL_CHUNKS: usize = 90; // 512 * 45 / 256 = 90 chunks of 256 bits
+
+// Structural sizes
+pub const K1: usize = 4;
+pub const K2: usize = 4;
+pub const M_S_RINGS: usize = 32;
+pub const M_S_SCALARS: usize = M_S_RINGS * RING_DIM_256; // 8,192
+pub const B_ZS: i64 = 250_000;
+pub const B_Z0: i64 = 31;
+
+// Wire field sizes
+pub const CLIENT_HEADER_BYTES: usize = 16;
+pub const CLIENT_DIGESTS_BYTES: usize = 560;
+pub const CLIENT_T1_COEFFS: usize = K1 * 512; // 2,048 Fp64 = 16,384 B
+pub const CLIENT_R1_ROW_ROUNDS: usize = 17;
+pub const CLIENT_R1_COL_ROUNDS: usize = 17;
+pub const CLIENT_P1_COEFFS: usize = K1 * 64 - 1; // 255 Ext2 = 4,080 B
+pub const CLIENT_U2_COEFFS: usize = K2 * 512; // 2,048 Fp64 = 16,384 B
+pub const CLIENT_R2_ROUNDS: usize = 15;
+pub const CLIENT_P2_COEFFS: usize = K2 * 64 - 1; // 255 Ext2 = 4,080 B
+pub const CLIENT_PS_REST_COEFFS: usize = 255; // 255 Ext2 = 4,080 B
+pub const CLIENT_Z0_PACKED_BYTES: usize = 256 * 6 / 8; // 192 B
+
+pub const CLIENT_ZS_RAW_BYTES: usize = M_S_SCALARS * 19 / 8; // 19,456 B
+pub const CLIENT_ZS_SIGNS_BYTES: usize = M_S_SCALARS / 8; // 1,024 B
+pub const CLIENT_ZS_LO15_BYTES: usize = M_S_SCALARS * 15 / 8; // 15,360 B
+pub const CLIENT_ZS_MIN_GR_BYTES: usize =
+    CLIENT_ZS_SIGNS_BYTES + CLIENT_ZS_LO15_BYTES + (M_S_SCALARS / 8); // 17,408 B
+pub const CLIENT_MAX_HINTS_BYTES: usize = 128;
+
+pub const CLIENT_FIXED_BYTES: usize = CLIENT_HEADER_BYTES
+    + CLIENT_DIGESTS_BYTES
+    + CLIENT_T1_COEFFS * 8
+    + (CLIENT_R1_ROW_ROUNDS * 3 + 3) * 16
+    + (CLIENT_R1_COL_ROUNDS * 2 + 1) * 16
+    + CLIENT_P1_COEFFS * 16
+    + CLIENT_U2_COEFFS * 8
+    + (CLIENT_R2_ROUNDS * 2 + 1) * 16
+    + CLIENT_P2_COEFFS * 16
+    + CLIENT_PS_REST_COEFFS * 16
+    + CLIENT_Z0_PACKED_BYTES
+    + 2 // u16 z_s_coded_len
+    + 2; // u16 hints_len -> 47,700 B
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum WireError {
     InvalidLength,
     NonCanonicalFieldElement,
     NonZeroPadding,
-    WordExceeds62Bits,
-    InvalidTritEncoding,
     UnsupportedVersion,
     ProofTooLarge,
 }
@@ -75,26 +107,27 @@ pub struct PublicInputs {
 
 /// Canonical `DUMMY_NOOP_PUB` used to deterministically replace malformed or empty
 /// slots in Stage-A (`fluxe-stage-a-prover`).
-///
-/// Nullifier/commitment bytes are domain-separated constants derived from
-/// `BLAKE3("FLUXE-PQ-DUMMY-*-V1")` with `merkle_root = [0; 32]` and `fee = 0`.
 pub const DUMMY_NOOP_PUB: PublicInputs = PublicInputs {
     merkle_root: [0u8; 32],
     nullifier_0: [
-        0x71, 0x0e, 0x9b, 0x52, 0x3c, 0x84, 0x1a, 0x6f, 0xd0, 0x4b, 0x2e, 0x93, 0x58, 0xc7, 0x11, 0x8a,
-        0x44, 0x29, 0xe6, 0x05, 0x7d, 0xb2, 0x39, 0xf1, 0x6c, 0x80, 0x54, 0xa3, 0x1e, 0x97, 0x2b, 0x00,
+        0x71, 0x0e, 0x9b, 0x52, 0x3c, 0x84, 0x1a, 0x6f, 0xd0, 0x4b, 0x2e, 0x93, 0x58, 0xc7, 0x11,
+        0x8a, 0x44, 0x29, 0xe6, 0x05, 0x7d, 0xb2, 0x39, 0xf1, 0x6c, 0x80, 0x54, 0xa3, 0x1e, 0x97,
+        0x2b, 0x00,
     ],
     nullifier_1: [
-        0x71, 0x0e, 0x9b, 0x52, 0x3c, 0x84, 0x1a, 0x6f, 0xd0, 0x4b, 0x2e, 0x93, 0x58, 0xc7, 0x11, 0x8a,
-        0x44, 0x29, 0xe6, 0x05, 0x7d, 0xb2, 0x39, 0xf1, 0x6c, 0x80, 0x54, 0xa3, 0x1e, 0x97, 0x2b, 0x01,
+        0x71, 0x0e, 0x9b, 0x52, 0x3c, 0x84, 0x1a, 0x6f, 0xd0, 0x4b, 0x2e, 0x93, 0x58, 0xc7, 0x11,
+        0x8a, 0x44, 0x29, 0xe6, 0x05, 0x7d, 0xb2, 0x39, 0xf1, 0x6c, 0x80, 0x54, 0xa3, 0x1e, 0x97,
+        0x2b, 0x01,
     ],
     out_commitment_0: [
-        0x9a, 0x55, 0xc2, 0x18, 0x4e, 0x73, 0xb0, 0x2d, 0x61, 0x8f, 0x04, 0xd9, 0x37, 0x6e, 0xa2, 0x5c,
-        0x88, 0x14, 0x3b, 0xf0, 0x69, 0xc5, 0x20, 0x7a, 0xe1, 0x48, 0x93, 0x0d, 0xb6, 0x52, 0x7f, 0x00,
+        0x9a, 0x55, 0xc2, 0x18, 0x4e, 0x73, 0xb0, 0x2d, 0x61, 0x8f, 0x04, 0xd9, 0x37, 0x6e, 0xa2,
+        0x5c, 0x88, 0x14, 0x3b, 0xf0, 0x69, 0xc5, 0x20, 0x7a, 0xe1, 0x48, 0x93, 0x0d, 0xb6, 0x52,
+        0x7f, 0x00,
     ],
     out_commitment_1: [
-        0x9a, 0x55, 0xc2, 0x18, 0x4e, 0x73, 0xb0, 0x2d, 0x61, 0x8f, 0x04, 0xd9, 0x37, 0x6e, 0xa2, 0x5c,
-        0x88, 0x14, 0x3b, 0xf0, 0x69, 0xc5, 0x20, 0x7a, 0xe1, 0x48, 0x93, 0x0d, 0xb6, 0x52, 0x7f, 0x01,
+        0x9a, 0x55, 0xc2, 0x18, 0x4e, 0x73, 0xb0, 0x2d, 0x61, 0x8f, 0x04, 0xd9, 0x37, 0x6e, 0xa2,
+        0x5c, 0x88, 0x14, 0x3b, 0xf0, 0x69, 0xc5, 0x20, 0x7a, 0xe1, 0x48, 0x93, 0x0d, 0xb6, 0x52,
+        0x7f, 0x01,
     ],
     fee: 0,
 };
@@ -137,503 +170,673 @@ impl PublicInputs {
     }
 }
 
-/// Canonical serialized client proof envelope (`<= 22 KiB`).
-///
-/// Header (293 bytes):
-/// - `version: u8` (`1`)
-/// - `h_lat: [u8; 256]` (`32` canonical `Fp64` coeffs in LE bytes)
-/// - `z_digest: [u8; 32]` (`BLAKE3` digest binding $\mathbf{z}_i$)
-/// - `body_len: u32` (little-endian length of `body`)
-/// - `body: Vec<u8>` (folded `SuperNeo` + `LNPS` rANS/GR compressed response)
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ClientPqProof {
-    pub version: u8,
-    #[serde(with = "serde_h_lat")]
-    pub h_lat: [u8; H_LAT_BYTES],
-    pub z_digest: [u8; Z_DIGEST_BYTES],
-    pub body: Vec<u8>,
+/// Deterministic constant-time bijection `Fold255(seed: [u8; 32]) -> [u8; 256]` onto $\mathcal{C}_{255}$:
+/// $\{ c \in \{0,1\}^{256} : \mathrm{wt}(c) < 128 \} \cup \{ \mathrm{wt}(c) = 128 \land c_{255} = 0 \}$.
+#[inline]
+pub fn fold255(seed: &[u8; 32]) -> [u8; RING_DIM_256] {
+    let mut b = [0u8; RING_DIM_256];
+    let mut hw = 0usize;
+    let mut k = 0usize;
+    while k < RING_DIM_256 {
+        let bit = (seed[k >> 3] >> (k & 7)) & 1;
+        b[k] = bit;
+        hw += bit as usize;
+        k += 1;
+    }
+    let flip = ((hw > 128) | ((hw == 128) & (b[255] == 1))) as u8;
+    let mut c = [0u8; RING_DIM_256];
+    let mut k = 0usize;
+    while k < RING_DIM_256 {
+        c[k] = b[k] ^ flip;
+        k += 1;
+    }
+    c
 }
 
-mod serde_h_lat {
-    use super::H_LAT_BYTES;
-    use serde::{Deserializer, Serializer};
+/// Verify that `c` is a valid member of $\mathcal{C}_{255}$.
+#[inline]
+pub fn is_valid_c255(c: &[u8; RING_DIM_256]) -> bool {
+    let mut hw = 0usize;
+    for &bit in c {
+        if bit > 1 {
+            return false;
+        }
+        hw += bit as usize;
+    }
+    hw < 128 || (hw == 128 && c[255] == 0)
+}
 
-    pub fn serialize<S: Serializer>(val: &[u8; H_LAT_BYTES], ser: S) -> Result<S::Ok, S::Error> {
-        ser.serialize_bytes(val)
+/// Structured binary Ring-SIS matrix `A_ring` (`n = 28`, `m = 23,040` bits, `162.445`-bit PQ SIS)
+/// backed by a single 65,536-element `Fp64` table (`512 KiB`).
+#[derive(Clone, Debug)]
+pub struct ARingPrehash {
+    pub seed_32b: [u8; 32],
+    pub a_base: Vec<Fp64>,
+}
+
+impl ARingPrehash {
+    pub fn from_seed(seed_32b: [u8; 32]) -> Self {
+        let mut h = Shake256::new();
+        h.update(DOMAIN_ARING);
+        h.update(&seed_32b);
+        let mut r = h.finalize_xof();
+        let mut raw = vec![0u8; ARING_BASE_LEN * 8];
+        r.read(&mut raw);
+        let mut a_base = Vec::with_capacity(ARING_BASE_LEN);
+        for chunk in raw.chunks_exact(8) {
+            a_base.push(Fp64::from_u64(u64::from_le_bytes(chunk.try_into().unwrap())));
+        }
+        Self { seed_32b, a_base }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<[u8; H_LAT_BYTES], D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = [u8; H_LAT_BYTES];
-            fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                write!(f, "{H_LAT_BYTES} bytes")
-            }
-            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                v.try_into()
-                    .map_err(|_| E::invalid_length(v.len(), &self))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = [0u8; H_LAT_BYTES];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+    /// Compute `h_U = A_ring * bits(U_i)` (`28` `Fp64` elements).
+    pub fn hash_u_labels(&self, u_labels: &[u64; U_LABEL_COEFFS]) -> [Fp64; H_U_COEFFS] {
+        let mut chunk_words = [[0u64; 4]; U_LABEL_CHUNKS];
+        for ring_idx in 0..2 {
+            let u_ring = &u_labels[ring_idx * RING_DIM_256..(ring_idx + 1) * RING_DIM_256];
+            for bit_plane in 0..U_LABEL_BITS {
+                let s = ring_idx * U_LABEL_BITS + bit_plane;
+                for w in 0..4 {
+                    let mut mask = 0u64;
+                    let base = w * 64;
+                    for lane in 0..64 {
+                        let bit = (u_ring[base + lane] >> bit_plane) & 1;
+                        mask |= bit << lane;
+                    }
+                    chunk_words[s][w] = mask;
                 }
-                Ok(out)
             }
         }
-        de.deserialize_bytes(Visitor)
+
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe { hash_u_labels_avx2(&self.a_base, &chunk_words) };
+        }
+
+        let mask_idx = ARING_BASE_LEN - 1;
+        let mut out = [Fp64::ZERO; H_U_COEFFS];
+        for r in 0..H_U_COEFFS {
+            let mut acc = 0u128;
+            for s in 0..U_LABEL_CHUNKS {
+                let start = ((r * U_LABEL_CHUNKS + s) * RING_DIM_256) & mask_idx;
+                let a_slice = &self.a_base[start..start + RING_DIM_256];
+                for w in 0..4 {
+                    let mut bits = chunk_words[s][w];
+                    let base = w * 64;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        acc += a_slice[base + tz].to_u64() as u128;
+                    }
+                }
+            }
+            out[r] = Fp64::from_u128(acc);
+        }
+        out
     }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn hash_u_labels_avx2(
+    a_base: &[Fp64],
+    chunk_words: &[[u64; 4]; U_LABEL_CHUNKS],
+) -> [Fp64; H_U_COEFFS] {
+    use core::arch::x86_64::*;
+    const fn make_lut() -> [[u64; 4]; 16] {
+        let mut t = [[0u64; 4]; 16];
+        let mut n = 0usize;
+        while n < 16 {
+            let mut j = 0usize;
+            while j < 4 {
+                t[n][j] = if ((n >> j) & 1) != 0 { u64::MAX } else { 0 };
+                j += 1;
+            }
+            n += 1;
+        }
+        t
+    }
+    static LUT: [[u64; 4]; 16] = make_lut();
+
+    unsafe {
+        let m32 = _mm256_set1_epi64x(0xFFFF_FFFFi64);
+        let mask_idx = ARING_BASE_LEN - 1;
+        let mut acc_lo = [_mm256_setzero_si256(); H_U_COEFFS];
+        let mut acc_hi = [_mm256_setzero_si256(); H_U_COEFFS];
+        let mut blk_masks = [_mm256_setzero_si256(); 10 * 64];
+
+        let mut s_blk = 0usize;
+        while s_blk < U_LABEL_CHUNKS {
+            for b in 0..10 {
+                let s = s_blk + b;
+                let dst = &mut blk_masks[b * 64..(b + 1) * 64];
+                for w in 0..4 {
+                    let word = chunk_words[s][w];
+                    for nib in 0..16 {
+                        let idx = ((word >> (nib * 4)) & 0xF) as usize;
+                        dst[w * 16 + nib] =
+                            _mm256_loadu_si256(LUT[idx].as_ptr() as *const __m256i);
+                    }
+                }
+            }
+            for r in 0..H_U_COEFFS {
+                let mut alo = acc_lo[r];
+                let mut ahi = acc_hi[r];
+                for b in 0..10 {
+                    let s = s_blk + b;
+                    let start = ((r * U_LABEL_CHUNKS + s) * RING_DIM_256) & mask_idx;
+                    let a_ptr = a_base.as_ptr().add(start) as *const __m256i;
+                    let m_ptr = blk_masks.as_ptr().add(b * 64);
+                    for c in 0..64 {
+                        let av = _mm256_loadu_si256(a_ptr.add(c));
+                        let mv = *m_ptr.add(c);
+                        let masked = _mm256_and_si256(av, mv);
+                        alo = _mm256_add_epi64(alo, _mm256_and_si256(masked, m32));
+                        ahi = _mm256_add_epi64(ahi, _mm256_srli_epi64(masked, 32));
+                    }
+                }
+                acc_lo[r] = alo;
+                acc_hi[r] = ahi;
+            }
+            s_blk += 10;
+        }
+
+        let mut out = [Fp64::ZERO; H_U_COEFFS];
+        for r in 0..H_U_COEFFS {
+            let mut t0 = [0u64; 4];
+            let mut t1 = [0u64; 4];
+            _mm256_storeu_si256(t0.as_mut_ptr() as *mut __m256i, acc_lo[r]);
+            _mm256_storeu_si256(t1.as_mut_ptr() as *mut __m256i, acc_hi[r]);
+            let h0 = (t0[0] + t0[1] + t0[2] + t0[3]) as u128;
+            let h1 = (t1[0] + t1[1] + t1[2] + t1[3]) as u128;
+            out[r] = Fp64::from_u128(h0 + (h1 << 32));
+        }
+        out
+    }
+}
+
+/// Build the exact `440`-byte client FS message:
+/// `DOMAIN_FS [16 B] || pub_i [168 B] || h_U [224 B] || h_fold_i [32 B]`.
+pub fn build_fs_message(
+    pub_inputs: &PublicInputs,
+    h_u: &[Fp64; H_U_COEFFS],
+    h_fold: &[Fp64; H_FOLD_COEFFS],
+) -> [u8; FS_MSG_BYTES] {
+    let mut msg = [0u8; FS_MSG_BYTES];
+    msg[0..16].copy_from_slice(DOMAIN_FS);
+    msg[16..184].copy_from_slice(&pub_inputs.to_bytes());
+    let mut off = 184;
+    for &x in h_u {
+        msg[off..off + 8].copy_from_slice(&x.to_u64().to_le_bytes());
+        off += 8;
+    }
+    for &x in h_fold {
+        msg[off..off + 8].copy_from_slice(&x.to_u64().to_le_bytes());
+        off += 8;
+    }
+    debug_assert_eq!(off, FS_MSG_BYTES);
+    msg
+}
+
+/// Derive `(seed_c, c_i in C_255)` via exact 4-permutation `SHAKE256`.
+pub fn derive_fs_challenge(
+    pub_inputs: &PublicInputs,
+    h_u: &[Fp64; H_U_COEFFS],
+    h_fold: &[Fp64; H_FOLD_COEFFS],
+) -> ([u8; 32], [u8; RING_DIM_256]) {
+    let msg = build_fs_message(pub_inputs, h_u, h_fold);
+    let seed_c = Shake256::digest::<32>(&msg);
+    let c_i = fold255(&seed_c);
+    (seed_c, c_i)
+}
+
+/// Compute Stage-B public batch digest `D_pub` (`32 B`):
+/// `SHAKE256(DOMAIN_PUB || N (u64 LE) || pub_0 || ... || pub_{N-1})`.
+pub fn compute_d_pub(pubs: &[PublicInputs]) -> [u8; 32] {
+    let mut h = Shake256::new();
+    h.update(DOMAIN_PUB);
+    h.update(&(pubs.len() as u64).to_le_bytes());
+    for p in pubs {
+        h.update(&p.to_bytes());
+    }
+    let mut out = [0u8; 32];
+    h.finalize_xof().read(&mut out);
+    out
+}
+
+/// Canonical encoding of `z_s` (`8,192` signed scalars in `[-250_000, 250_000]`):
+/// - Golomb-Rice `k = 15`: `signs (1,024 B) || lo15 (15,360 B) || unary_q (LSB-first, 0-padded)`,
+/// - Falls back to `FLAG_ZS_RAW` (exact `19,456 B`, 19-bit biased `+ 250_000`) if GR reaches `19,456 B`.
+pub fn encode_zs(z_s: &[i64]) -> Result<(u8, Vec<u8>), WireError> {
+    if z_s.len() != M_S_SCALARS {
+        return Err(WireError::InvalidLength);
+    }
+    let mut signs = vec![0u8; CLIENT_ZS_SIGNS_BYTES];
+    let mut lo15 = vec![0u8; CLIENT_ZS_LO15_BYTES];
+    let mut unary = Vec::with_capacity(M_S_SCALARS / 4);
+
+    let mut lo_bit_pos = 0usize;
+    let mut u_byte = 0u8;
+    let mut u_bit = 0u8;
+
+    for (j, &val) in z_s.iter().enumerate() {
+        if val < -B_ZS || val > B_ZS {
+            return Err(WireError::InvalidLength);
+        }
+        let abs = val.unsigned_abs();
+        if val < 0 {
+            signs[j >> 3] |= 1u8 << (j & 7);
+        }
+        let low = abs & 0x7FFF;
+        for b in 0..15 {
+            if (low >> b) & 1 != 0 {
+                lo15[lo_bit_pos >> 3] |= 1u8 << (lo_bit_pos & 7);
+            }
+            lo_bit_pos += 1;
+        }
+        let q = (abs >> 15) as u8;
+        for _ in 0..q {
+            u_byte |= 1u8 << u_bit;
+            u_bit += 1;
+            if u_bit == 8 {
+                unary.push(u_byte);
+                u_byte = 0;
+                u_bit = 0;
+            }
+        }
+        // terminating 0-bit
+        u_bit += 1;
+        if u_bit == 8 {
+            unary.push(u_byte);
+            u_byte = 0;
+            u_bit = 0;
+        }
+    }
+    if u_bit > 0 {
+        unary.push(u_byte);
+    }
+
+    let gr_len = CLIENT_ZS_SIGNS_BYTES + CLIENT_ZS_LO15_BYTES + unary.len();
+    if gr_len < CLIENT_ZS_RAW_BYTES {
+        let mut out = Vec::with_capacity(gr_len);
+        out.extend_from_slice(&signs);
+        out.extend_from_slice(&lo15);
+        out.extend_from_slice(&unary);
+        Ok((0u8, out))
+    } else {
+        Ok((FLAG_ZS_RAW, encode_zs_raw(z_s)?))
+    }
+}
+
+/// Raw canonical 19-bit shifted encoding (`z_s + 250_000 in [0, 500_000]`), `19,456 B`.
+pub fn encode_zs_raw(z_s: &[i64]) -> Result<Vec<u8>, WireError> {
+    if z_s.len() != M_S_SCALARS {
+        return Err(WireError::InvalidLength);
+    }
+    let mut out = vec![0u8; CLIENT_ZS_RAW_BYTES];
+    let mut bit_pos = 0usize;
+    for &val in z_s {
+        if val < -B_ZS || val > B_ZS {
+            return Err(WireError::InvalidLength);
+        }
+        let u = (val + B_ZS) as u64;
+        for b in 0..19 {
+            if (u >> b) & 1 != 0 {
+                out[bit_pos >> 3] |= 1u8 << (bit_pos & 7);
+            }
+            bit_pos += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Strict canonical decoding of `z_s` (`8,192` scalars in `[-250_000, 250_000]`).
+///
+/// Rejects:
+/// - unknown flag bits (`flags & !FLAG_ZS_RAW != 0`),
+/// - length mismatch (`> 19,456 B` or `< 17,408 B` for GR, `!= 19,456 B` for raw),
+/// - `-0` (`sign == 1 && abs == 0`),
+/// - overlong unary quotients (`q > 7`),
+/// - `|z_s[j]| > 250_000`,
+/// - non-zero padding bits in final unary byte or extra trailing bytes.
+pub fn decode_zs(flags: u8, coded: &[u8]) -> Result<Vec<i64>, WireError> {
+    if (flags & !FLAG_ZS_RAW) != 0 {
+        return Err(WireError::InvalidLength);
+    }
+    if (flags & FLAG_ZS_RAW) != 0 {
+        if coded.len() != CLIENT_ZS_RAW_BYTES {
+            return Err(WireError::InvalidLength);
+        }
+        let mut out = Vec::with_capacity(M_S_SCALARS);
+        let mut bit_pos = 0usize;
+        let last_safe = M_S_SCALARS - 2;
+        for j in 0..M_S_SCALARS {
+            let byte_idx = bit_pos >> 3;
+            let shift = bit_pos & 7;
+            let raw_u32 = if j < last_safe {
+                u32::from_le_bytes([
+                    coded[byte_idx],
+                    coded[byte_idx + 1],
+                    coded[byte_idx + 2],
+                    coded[byte_idx + 3],
+                ])
+            } else {
+                let mut b = [0u8; 4];
+                let rem = (coded.len() - byte_idx).min(4);
+                b[..rem].copy_from_slice(&coded[byte_idx..byte_idx + rem]);
+                u32::from_le_bytes(b)
+            };
+            let u = ((raw_u32 >> shift) & 0x7_FFFF) as u64;
+            bit_pos += 19;
+            if u > (2 * B_ZS) as u64 {
+                return Err(WireError::InvalidLength);
+            }
+            out.push(u as i64 - B_ZS);
+        }
+        return Ok(out);
+    }
+
+    if coded.len() < CLIENT_ZS_MIN_GR_BYTES || coded.len() >= CLIENT_ZS_RAW_BYTES {
+        return Err(WireError::InvalidLength);
+    }
+    let signs = &coded[0..CLIENT_ZS_SIGNS_BYTES];
+    let lo15 = &coded[CLIENT_ZS_SIGNS_BYTES..CLIENT_ZS_SIGNS_BYTES + CLIENT_ZS_LO15_BYTES];
+    let unary = &coded[CLIENT_ZS_SIGNS_BYTES + CLIENT_ZS_LO15_BYTES..];
+
+    let mut out = Vec::with_capacity(M_S_SCALARS);
+    let mut lo_bit_pos = 0usize;
+    let mut u_byte_idx = 0usize;
+    let mut u_buf = 0u64;
+    let mut u_bits_left = 0u32;
+    let lo_fast_end = M_S_SCALARS - 2;
+
+    for j in 0..M_S_SCALARS {
+        while u_bits_left < 8 && u_byte_idx < unary.len() {
+            u_buf |= (unary[u_byte_idx] as u64) << u_bits_left;
+            u_bits_left += 8;
+            u_byte_idx += 1;
+        }
+        if u_bits_left == 0 {
+            return Err(WireError::InvalidLength);
+        }
+        let q = u_buf.trailing_ones();
+        if q > 7 || q + 1 > u_bits_left {
+            return Err(WireError::InvalidLength);
+        }
+        u_buf >>= q + 1;
+        u_bits_left -= q + 1;
+
+        let lo_byte = lo_bit_pos >> 3;
+        let lo_shift = lo_bit_pos & 7;
+        let lo_word = if j < lo_fast_end {
+            u32::from_le_bytes([
+                lo15[lo_byte],
+                lo15[lo_byte + 1],
+                lo15[lo_byte + 2],
+                lo15[lo_byte + 3],
+            ])
+        } else {
+            let mut b = [0u8; 4];
+            let rem = (lo15.len() - lo_byte).min(4);
+            b[..rem].copy_from_slice(&lo15[lo_byte..lo_byte + rem]);
+            u32::from_le_bytes(b)
+        };
+        let low = (lo_word >> lo_shift) & 0x7FFF;
+        lo_bit_pos += 15;
+
+        let abs = (q << 15) | low;
+        if abs > B_ZS as u32 {
+            return Err(WireError::InvalidLength);
+        }
+        let sign = (signs[j >> 3] >> (j & 7)) & 1;
+        if abs == 0 && sign != 0 {
+            return Err(WireError::InvalidLength);
+        }
+        let signed = if sign != 0 { -(abs as i64) } else { abs as i64 };
+        out.push(signed);
+    }
+
+    // Reject non-zero trailing padding bits and any trailing bytes beyond the final byte
+    if u_byte_idx != unary.len() || u_bits_left >= 8 || u_buf != 0 {
+        return Err(WireError::InvalidLength);
+    }
+
+    Ok(out)
+}
+
+/// Canonical `ClientPqProof` wire envelope (`PROTOCOL_VERSION = 1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientPqProof {
+    pub version: u8,
+    pub flags: u8,
+    pub reserved: [u8; 14],
+    pub digests_bytes: [u8; CLIENT_DIGESTS_BYTES],
+    pub t1: Vec<Fp64>,
+    pub r1_row_sc: Vec<[Fp64Ext2; 3]>,
+    pub r1_row_evals: [Fp64Ext2; 3],
+    pub r1_col_sc: Vec<[Fp64Ext2; 2]>,
+    pub r1_col_w_eval: Fp64Ext2,
+    pub p1_coeffs: Vec<Fp64Ext2>,
+    pub u2: Vec<Fp64>,
+    pub r2_sc: Vec<[Fp64Ext2; 2]>,
+    pub r2_w_eval: Fp64Ext2,
+    pub p2_coeffs: Vec<Fp64Ext2>,
+    pub p_s_rest: Vec<Fp64Ext2>,
+    pub z_0_packed: [u8; CLIENT_Z0_PACKED_BYTES],
+    pub z_s_coded: Vec<u8>,
+    pub u_hints: Vec<u8>,
 }
 
 impl ClientPqProof {
-    pub const HEADER_BYTES: usize = 1 + H_LAT_BYTES + Z_DIGEST_BYTES + 4; // 293 bytes
-
-    pub fn validate_h_lat(&self) -> Result<[Fp64; H_LAT_COEFFS], WireError> {
-        decode_h_lat(&self.h_lat)
-    }
-
     pub fn to_bytes(&self) -> Result<Vec<u8>, WireError> {
-        let total = Self::HEADER_BYTES + self.body.len();
+        if self.version != PROTOCOL_VERSION {
+            return Err(WireError::UnsupportedVersion);
+        }
+        if (self.flags & !FLAG_ZS_RAW) != 0 || self.reserved != [0u8; 14] {
+            return Err(WireError::NonZeroPadding);
+        }
+        if self.t1.len() != CLIENT_T1_COEFFS
+            || self.r1_row_sc.len() != CLIENT_R1_ROW_ROUNDS
+            || self.r1_col_sc.len() != CLIENT_R1_COL_ROUNDS
+            || self.p1_coeffs.len() != CLIENT_P1_COEFFS
+            || self.u2.len() != CLIENT_U2_COEFFS
+            || self.r2_sc.len() != CLIENT_R2_ROUNDS
+            || self.p2_coeffs.len() != CLIENT_P2_COEFFS
+            || self.p_s_rest.len() != CLIENT_PS_REST_COEFFS
+            || self.u_hints.len() > CLIENT_MAX_HINTS_BYTES
+        {
+            return Err(WireError::InvalidLength);
+        }
+        // Validate z_s_coded canonicality
+        let _ = decode_zs(self.flags, &self.z_s_coded)?;
+
+        let total = CLIENT_FIXED_BYTES + self.z_s_coded.len() + self.u_hints.len();
         if total > MAX_CLIENT_PROOF_BYTES {
             return Err(WireError::ProofTooLarge);
         }
         let mut out = Vec::with_capacity(total);
         out.push(self.version);
-        out.extend_from_slice(&self.h_lat);
-        out.extend_from_slice(&self.z_digest);
-        out.extend_from_slice(&(self.body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.body);
+        out.push(self.flags);
+        out.extend_from_slice(&self.reserved);
+        out.extend_from_slice(&self.digests_bytes);
+        for x in &self.t1 {
+            out.extend_from_slice(&x.to_u64().to_le_bytes());
+        }
+        for [c0, c2, c3] in &self.r1_row_sc {
+            for c in [c0, c2, c3] {
+                out.extend_from_slice(&c.c0.to_u64().to_le_bytes());
+                out.extend_from_slice(&c.c1.to_u64().to_le_bytes());
+            }
+        }
+        for c in &self.r1_row_evals {
+            out.extend_from_slice(&c.c0.to_u64().to_le_bytes());
+            out.extend_from_slice(&c.c1.to_u64().to_le_bytes());
+        }
+        for [c0, c2] in &self.r1_col_sc {
+            for c in [c0, c2] {
+                out.extend_from_slice(&c.c0.to_u64().to_le_bytes());
+                out.extend_from_slice(&c.c1.to_u64().to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.r1_col_w_eval.c0.to_u64().to_le_bytes());
+        out.extend_from_slice(&self.r1_col_w_eval.c1.to_u64().to_le_bytes());
+        for c in &self.p1_coeffs {
+            out.extend_from_slice(&c.c0.to_u64().to_le_bytes());
+            out.extend_from_slice(&c.c1.to_u64().to_le_bytes());
+        }
+        for x in &self.u2 {
+            out.extend_from_slice(&x.to_u64().to_le_bytes());
+        }
+        for [c0, c2] in &self.r2_sc {
+            for c in [c0, c2] {
+                out.extend_from_slice(&c.c0.to_u64().to_le_bytes());
+                out.extend_from_slice(&c.c1.to_u64().to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.r2_w_eval.c0.to_u64().to_le_bytes());
+        out.extend_from_slice(&self.r2_w_eval.c1.to_u64().to_le_bytes());
+        for c in &self.p2_coeffs {
+            out.extend_from_slice(&c.c0.to_u64().to_le_bytes());
+            out.extend_from_slice(&c.c1.to_u64().to_le_bytes());
+        }
+        for c in &self.p_s_rest {
+            out.extend_from_slice(&c.c0.to_u64().to_le_bytes());
+            out.extend_from_slice(&c.c1.to_u64().to_le_bytes());
+        }
+        out.extend_from_slice(&self.z_0_packed);
+        out.extend_from_slice(&(self.z_s_coded.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(self.u_hints.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.z_s_coded);
+        out.extend_from_slice(&self.u_hints);
         Ok(out)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WireError> {
-        if bytes.len() < Self::HEADER_BYTES || bytes.len() > MAX_CLIENT_PROOF_BYTES {
+        if bytes.len() < CLIENT_FIXED_BYTES || bytes.len() > MAX_CLIENT_PROOF_BYTES {
             return Err(WireError::InvalidLength);
         }
         let version = bytes[0];
         if version != PROTOCOL_VERSION {
             return Err(WireError::UnsupportedVersion);
         }
-        let mut h_lat = [0u8; H_LAT_BYTES];
-        h_lat.copy_from_slice(&bytes[1..1 + H_LAT_BYTES]);
-        let _ = decode_h_lat(&h_lat)?;
-        let mut z_digest = [0u8; Z_DIGEST_BYTES];
-        let z_off = 1 + H_LAT_BYTES;
-        z_digest.copy_from_slice(&bytes[z_off..z_off + Z_DIGEST_BYTES]);
-        let len_off = z_off + Z_DIGEST_BYTES;
-        let body_len = u32::from_le_bytes(bytes[len_off..len_off + 4].try_into().unwrap()) as usize;
-        let body_off = len_off + 4;
-        if bytes.len() != body_off + body_len {
+        let flags = bytes[1];
+        if (flags & !FLAG_ZS_RAW) != 0 {
             return Err(WireError::InvalidLength);
         }
-        Ok(Self {
-            version,
-            h_lat,
-            z_digest,
-            body: bytes[body_off..].to_vec(),
-        })
-    }
-}
-
-pub fn encode_h_lat(coeffs: &[Fp64; H_LAT_COEFFS]) -> [u8; H_LAT_BYTES] {
-    let mut out = [0u8; H_LAT_BYTES];
-    for (i, c) in coeffs.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&c.to_u64().to_le_bytes());
-    }
-    out
-}
-
-pub fn decode_h_lat(bytes: &[u8; H_LAT_BYTES]) -> Result<[Fp64; H_LAT_COEFFS], WireError> {
-    let mut out = [Fp64::ZERO; H_LAT_COEFFS];
-    for i in 0..H_LAT_COEFFS {
-        let v = u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
-        if v >= MODULUS {
-            return Err(WireError::NonCanonicalFieldElement);
-        }
-        out[i] = Fp64::from_canonical_u64(v);
-    }
-    Ok(out)
-}
-
-/// Computes Stage-2 Fiat-Shamir hash:
-/// `h_fs_i = BLAKE3("FLUXE-PQ-FS-V1" || pub_i.to_bytes() || h_lat_i)`.
-pub fn compute_fs_hash(pub_inputs: &PublicInputs, h_lat: &[u8; H_LAT_BYTES]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_FS);
-    hasher.update(&pub_inputs.to_bytes());
-    hasher.update(h_lat);
-    *hasher.finalize().as_bytes()
-}
-
-/// Deterministically maps `h_fs_i` to a sparse ternary challenge $c_i \in \{-1, 0, +1\}^{64}$
-/// with fixed Hamming weight $w_c = 24$ using constant-time rejection-free 24-step
-/// Fisher-Yates over `BLAKE3` XOF output.
-pub fn derive_ternary_challenge(h_fs: &[u8; 32]) -> [i8; CHALLENGE_TRITS] {
-    let mut xof_bytes = [0u8; CHALLENGE_HAMMING_WEIGHT * 4 + 4];
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_CHAL);
-    hasher.update(h_fs);
-    hasher.finalize_xof().fill(&mut xof_bytes);
-
-    let mut indices = [0u8; CHALLENGE_TRITS];
-    let mut i = 0;
-    while i < CHALLENGE_TRITS {
-        indices[i] = i as u8;
-        i += 1;
-    }
-
-    let mut step = 0usize;
-    while step < CHALLENGE_HAMMING_WEIGHT {
-        let r = u32::from_le_bytes(xof_bytes[step * 4..(step + 1) * 4].try_into().unwrap());
-        let rem = (CHALLENGE_TRITS - step) as u64;
-        let offset = (((r as u64) * rem) >> 32) as usize;
-        let j = step + offset;
-
-        // Constant-time oblivious swap of indices[step] and indices[j]
-        let val_step = indices[step];
-        let mut val_j = 0u8;
-        let mut k = 0usize;
-        while k < CHALLENGE_TRITS {
-            let eq = ((k == j) as u8).wrapping_neg();
-            val_j |= indices[k] & eq;
-            indices[k] = (val_step & eq) | (indices[k] & !eq);
-            k += 1;
-        }
-        indices[step] = val_j;
-        step += 1;
-    }
-
-    let sign_bits = u32::from_le_bytes(
-        xof_bytes[CHALLENGE_HAMMING_WEIGHT * 4..CHALLENGE_HAMMING_WEIGHT * 4 + 4]
-            .try_into()
-            .unwrap(),
-    );
-
-    let mut c = [0i8; CHALLENGE_TRITS];
-    let mut k = 0usize;
-    while k < CHALLENGE_HAMMING_WEIGHT {
-        let pos = indices[k] as usize;
-        let is_neg = ((sign_bits >> k) & 1) as i8;
-        let trit = 1i8 - 2 * is_neg;
-        // Constant-time write at pos
-        let mut m = 0usize;
-        while m < CHALLENGE_TRITS {
-            let eq = ((m == pos) as i8).wrapping_neg();
-            c[m] = (trit & eq) | (c[m] & !eq);
-            m += 1;
-        }
-        k += 1;
-    }
-    c
-}
-
-/// Computes `(h_fs_i, c_i)` from `pub_inputs` and `h_lat`.
-pub fn derive_fs_challenge(
-    pub_inputs: &PublicInputs,
-    h_lat: &[u8; H_LAT_BYTES],
-) -> ([u8; 32], [i8; CHALLENGE_TRITS]) {
-    let h_fs = compute_fs_hash(pub_inputs, h_lat);
-    let c = derive_ternary_challenge(&h_fs);
-    (h_fs, c)
-}
-
-/// Computes `z_digest_i = BLAKE3("FLUXE-PQ-ZDIGEST-V1" || z_le_bytes)`.
-pub fn compute_z_digest(z_coeffs: &[Fp64]) -> [u8; Z_DIGEST_BYTES] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_ZDIGEST);
-    for c in z_coeffs {
-        hasher.update(&c.to_u64().to_le_bytes());
-    }
-    *hasher.finalize().as_bytes()
-}
-
-/// Encodes 64 ternary coefficients `{-1, 0, +1}` into 16 bytes (2 bits each, LSB-first):
-/// `0 -> 0b00`, `+1 -> 0b01`, `-1 -> 0b10`.
-pub fn pack_ternary_trits(c: &[i8; CHALLENGE_TRITS]) -> Result<[u8; CHALLENGE_BYTES], WireError> {
-    let mut out = [0u8; CHALLENGE_BYTES];
-    for (idx, &v) in c.iter().enumerate() {
-        let code: u8 = match v {
-            0 => 0b00,
-            1 => 0b01,
-            -1 => 0b10,
-            _ => return Err(WireError::InvalidTritEncoding),
-        };
-        out[idx / 4] |= code << ((idx % 4) * 2);
-    }
-    Ok(out)
-}
-
-pub fn unpack_ternary_trits(bytes: &[u8; CHALLENGE_BYTES]) -> Result<[i8; CHALLENGE_TRITS], WireError> {
-    let mut c = [0i8; CHALLENGE_TRITS];
-    for idx in 0..CHALLENGE_TRITS {
-        let code = (bytes[idx / 4] >> ((idx % 4) * 2)) & 0b11;
-        c[idx] = match code {
-            0b00 => 0,
-            0b01 => 1,
-            0b10 => -1,
-            _ => return Err(WireError::InvalidTritEncoding),
-        };
-    }
-    Ok(c)
-}
-
-/// Packs an arbitrary byte slice into `num_limbs` 62-bit words (`< 2^62`), LSB-first.
-pub fn pack_bytes_to_62bit_limbs(bytes: &[u8], out: &mut [u64]) -> Result<(), WireError> {
-    let total_bits = bytes.len() * 8;
-    let required_limbs = total_bits.div_ceil(W_LIMB_BITS);
-    if out.len() != required_limbs {
-        return Err(WireError::InvalidLength);
-    }
-    out.fill(0);
-    for (bit_idx, limb) in out.iter_mut().enumerate() {
-        let start_bit = bit_idx * W_LIMB_BITS;
-        let end_bit = (start_bit + W_LIMB_BITS).min(total_bits);
-        let mut acc = 0u64;
-        for b in start_bit..end_bit {
-            let byte = bytes[b / 8];
-            let bit = ((byte >> (b % 8)) & 1) as u64;
-            acc |= bit << (b - start_bit);
-        }
-        *limb = acc;
-    }
-    Ok(())
-}
-
-/// Unpacks `num_limbs` 62-bit words back into `out_bytes.len()` bytes, enforcing that
-/// every limb `< 2^62` and any unused top bits in the final limb are zero.
-pub fn unpack_62bit_limbs_to_bytes(limbs: &[u64], out_bytes: &mut [u8]) -> Result<(), WireError> {
-    let total_bits = out_bytes.len() * 8;
-    let required_limbs = total_bits.div_ceil(W_LIMB_BITS);
-    if limbs.len() != required_limbs {
-        return Err(WireError::InvalidLength);
-    }
-    for &limb in limbs {
-        if limb > W_LIMB_MASK {
-            return Err(WireError::WordExceeds62Bits);
-        }
-    }
-    out_bytes.fill(0);
-    for (bit_idx, &limb) in limbs.iter().enumerate() {
-        let start_bit = bit_idx * W_LIMB_BITS;
-        let end_bit = (start_bit + W_LIMB_BITS).min(total_bits);
-        let used_bits = end_bit - start_bit;
-        if used_bits < W_LIMB_BITS && (limb >> used_bits) != 0 {
+        let mut reserved = [0u8; 14];
+        reserved.copy_from_slice(&bytes[2..16]);
+        if reserved != [0u8; 14] {
             return Err(WireError::NonZeroPadding);
         }
-        for b in start_bit..end_bit {
-            let bit = ((limb >> (b - start_bit)) & 1) as u8;
-            out_bytes[b / 8] |= bit << (b % 8);
-        }
-    }
-    Ok(())
-}
+        let mut off = 16usize;
 
-/// Stage-B-visible slot data packed into one 128-word slot of $W \in [0, 2^{62}-1]^{2^{23}}$.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SlotInput {
-    pub slot_valid: bool,
-    pub is_dummy_noop: bool,
-    pub version: u8,
-    pub pub_inputs: PublicInputs,
-    pub h_lat: [u8; H_LAT_BYTES],
-    pub c_trits: [i8; CHALLENGE_TRITS],
-    pub z_digest: [u8; Z_DIGEST_BYTES],
-}
+        let read_fp64 = |b: &[u8], off: &mut usize| -> Result<Fp64, WireError> {
+            let v = u64::from_le_bytes(b[*off..*off + 8].try_into().unwrap());
+            *off += 8;
+            if v >= MODULUS {
+                return Err(WireError::NonCanonicalFieldElement);
+            }
+            Ok(Fp64::from_canonical_u64(v))
+        };
+        let read_ext2 = |b: &[u8], off: &mut usize| -> Result<Fp64Ext2, WireError> {
+            let c0 = read_fp64(b, off)?;
+            let c1 = read_fp64(b, off)?;
+            Ok(Fp64Ext2::new(c0, c1))
+        };
 
-impl SlotInput {
-    pub fn pack_words(&self) -> Result<[u64; WORDS_PER_SLOT], WireError> {
-        if self.version != PROTOCOL_VERSION {
-            return Err(WireError::UnsupportedVersion);
-        }
-        let _ = decode_h_lat(&self.h_lat)?;
-        let c_bytes = pack_ternary_trits(&self.c_trits)?;
-
-        let mut words = [0u64; WORDS_PER_SLOT];
-        words[SLOT_WORD_HEADER] = (self.slot_valid as u64)
-            | ((self.is_dummy_noop as u64) << 1)
-            | ((self.version as u64) << 2);
-
-        pack_bytes_to_62bit_limbs(
-            &self.pub_inputs.to_bytes(),
-            &mut words[SLOT_WORD_PUB_START..SLOT_WORD_PUB_START + SLOT_WORD_PUB_LEN],
-        )?;
-        pack_bytes_to_62bit_limbs(
-            &self.h_lat,
-            &mut words[SLOT_WORD_HLAT_START..SLOT_WORD_HLAT_START + SLOT_WORD_HLAT_LEN],
-        )?;
-        pack_bytes_to_62bit_limbs(
-            &c_bytes,
-            &mut words[SLOT_WORD_CHAL_START..SLOT_WORD_CHAL_START + SLOT_WORD_CHAL_LEN],
-        )?;
-        pack_bytes_to_62bit_limbs(
-            &self.z_digest,
-            &mut words[SLOT_WORD_ZDIGEST_START..SLOT_WORD_ZDIGEST_START + SLOT_WORD_ZDIGEST_LEN],
-        )?;
-        // words[SLOT_K_ACTIVE..WORDS_PER_SLOT] remain 0
-        Ok(words)
-    }
-
-    pub fn unpack_words(words: &[u64; WORDS_PER_SLOT]) -> Result<Self, WireError> {
-        for &w in words {
-            if w > W_LIMB_MASK {
-                return Err(WireError::WordExceeds62Bits);
+        let mut digests_bytes = [0u8; CLIENT_DIGESTS_BYTES];
+        digests_bytes.copy_from_slice(&bytes[off..off + CLIENT_DIGESTS_BYTES]);
+        for chunk in digests_bytes.chunks_exact(8) {
+            if u64::from_le_bytes(chunk.try_into().unwrap()) >= MODULUS {
+                return Err(WireError::NonCanonicalFieldElement);
             }
         }
-        for &w in &words[SLOT_K_ACTIVE..WORDS_PER_SLOT] {
-            if w != 0 {
-                return Err(WireError::NonZeroPadding);
-            }
+        off += CLIENT_DIGESTS_BYTES;
+
+        let mut t1 = Vec::with_capacity(CLIENT_T1_COEFFS);
+        for _ in 0..CLIENT_T1_COEFFS {
+            t1.push(read_fp64(bytes, &mut off)?);
         }
-        let header = words[SLOT_WORD_HEADER];
-        if (header >> 10) != 0 {
-            return Err(WireError::NonZeroPadding);
+        let mut r1_row_sc = Vec::with_capacity(CLIENT_R1_ROW_ROUNDS);
+        for _ in 0..CLIENT_R1_ROW_ROUNDS {
+            r1_row_sc.push([
+                read_ext2(bytes, &mut off)?,
+                read_ext2(bytes, &mut off)?,
+                read_ext2(bytes, &mut off)?,
+            ]);
         }
-        let slot_valid = (header & 1) == 1;
-        let is_dummy_noop = ((header >> 1) & 1) == 1;
-        let version = ((header >> 2) & 0xFF) as u8;
-        if version != PROTOCOL_VERSION {
-            return Err(WireError::UnsupportedVersion);
+        let r1_row_evals = [
+            read_ext2(bytes, &mut off)?,
+            read_ext2(bytes, &mut off)?,
+            read_ext2(bytes, &mut off)?,
+        ];
+        let mut r1_col_sc = Vec::with_capacity(CLIENT_R1_COL_ROUNDS);
+        for _ in 0..CLIENT_R1_COL_ROUNDS {
+            r1_col_sc.push([read_ext2(bytes, &mut off)?, read_ext2(bytes, &mut off)?]);
         }
+        let r1_col_w_eval = read_ext2(bytes, &mut off)?;
+        let mut p1_coeffs = Vec::with_capacity(CLIENT_P1_COEFFS);
+        for _ in 0..CLIENT_P1_COEFFS {
+            p1_coeffs.push(read_ext2(bytes, &mut off)?);
+        }
+        let mut u2 = Vec::with_capacity(CLIENT_U2_COEFFS);
+        for _ in 0..CLIENT_U2_COEFFS {
+            u2.push(read_fp64(bytes, &mut off)?);
+        }
+        let mut r2_sc = Vec::with_capacity(CLIENT_R2_ROUNDS);
+        for _ in 0..CLIENT_R2_ROUNDS {
+            r2_sc.push([read_ext2(bytes, &mut off)?, read_ext2(bytes, &mut off)?]);
+        }
+        let r2_w_eval = read_ext2(bytes, &mut off)?;
+        let mut p2_coeffs = Vec::with_capacity(CLIENT_P2_COEFFS);
+        for _ in 0..CLIENT_P2_COEFFS {
+            p2_coeffs.push(read_ext2(bytes, &mut off)?);
+        }
+        let mut p_s_rest = Vec::with_capacity(CLIENT_PS_REST_COEFFS);
+        for _ in 0..CLIENT_PS_REST_COEFFS {
+            p_s_rest.push(read_ext2(bytes, &mut off)?);
+        }
+        let mut z_0_packed = [0u8; CLIENT_Z0_PACKED_BYTES];
+        z_0_packed.copy_from_slice(&bytes[off..off + CLIENT_Z0_PACKED_BYTES]);
+        off += CLIENT_Z0_PACKED_BYTES;
 
-        let mut pub_bytes = [0u8; PUBLIC_INPUTS_BYTES];
-        unpack_62bit_limbs_to_bytes(
-            &words[SLOT_WORD_PUB_START..SLOT_WORD_PUB_START + SLOT_WORD_PUB_LEN],
-            &mut pub_bytes,
-        )?;
-        let pub_inputs = PublicInputs::from_bytes(&pub_bytes)?;
-
-        let mut h_lat = [0u8; H_LAT_BYTES];
-        unpack_62bit_limbs_to_bytes(
-            &words[SLOT_WORD_HLAT_START..SLOT_WORD_HLAT_START + SLOT_WORD_HLAT_LEN],
-            &mut h_lat,
-        )?;
-        let _ = decode_h_lat(&h_lat)?;
-
-        let mut c_bytes = [0u8; CHALLENGE_BYTES];
-        unpack_62bit_limbs_to_bytes(
-            &words[SLOT_WORD_CHAL_START..SLOT_WORD_CHAL_START + SLOT_WORD_CHAL_LEN],
-            &mut c_bytes,
-        )?;
-        let c_trits = unpack_ternary_trits(&c_bytes)?;
-
-        let mut z_digest = [0u8; Z_DIGEST_BYTES];
-        unpack_62bit_limbs_to_bytes(
-            &words[SLOT_WORD_ZDIGEST_START..SLOT_WORD_ZDIGEST_START + SLOT_WORD_ZDIGEST_LEN],
-            &mut z_digest,
-        )?;
+        let z_s_len = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as usize;
+        off += 2;
+        let hints_len = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as usize;
+        off += 2;
+        if hints_len > CLIENT_MAX_HINTS_BYTES || off + z_s_len + hints_len != bytes.len() {
+            return Err(WireError::InvalidLength);
+        }
+        let z_s_coded = bytes[off..off + z_s_len].to_vec();
+        off += z_s_len;
+        let _ = decode_zs(flags, &z_s_coded)?;
+        let u_hints = bytes[off..off + hints_len].to_vec();
 
         Ok(Self {
-            slot_valid,
-            is_dummy_noop,
             version,
-            pub_inputs,
-            h_lat,
-            c_trits,
-            z_digest,
+            flags,
+            reserved,
+            digests_bytes,
+            t1,
+            r1_row_sc,
+            r1_row_evals,
+            r1_col_sc,
+            r1_col_w_eval,
+            p1_coeffs,
+            u2,
+            r2_sc,
+            r2_w_eval,
+            p2_coeffs,
+            p_s_rest,
+            z_0_packed,
+            z_s_coded,
+            u_hints,
         })
     }
-}
 
-/// Derives two independent multilinear evaluation points $\boldsymbol{\zeta}_1, \boldsymbol{\zeta}_2 \in (\mathbb{F}_{p^2})^{23}$
-/// from the joint Stage-A/Stage-B transcript seed using `"FLUXE-PQ-LINK-V1"`.
-pub fn derive_link_points(transcript_seed: &[u8]) -> ([Fp64Ext2; 23], [Fp64Ext2; 23]) {
-    let mut xof = [0u8; 2 * 23 * 16];
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_LINK);
-    hasher.update(transcript_seed);
-    hasher.finalize_xof().fill(&mut xof);
-
-    let mut z1 = [Fp64Ext2::ZERO; 23];
-    let mut z2 = [Fp64Ext2::ZERO; 23];
-    for i in 0..23 {
-        let off1 = i * 16;
-        let c0 = Fp64::from_u64(u64::from_le_bytes(xof[off1..off1 + 8].try_into().unwrap()));
-        let c1 = Fp64::from_u64(u64::from_le_bytes(xof[off1 + 8..off1 + 16].try_into().unwrap()));
-        z1[i] = Fp64Ext2::new(c0, c1);
-
-        let off2 = (23 + i) * 16;
-        let d0 = Fp64::from_u64(u64::from_le_bytes(xof[off2..off2 + 8].try_into().unwrap()));
-        let d1 = Fp64::from_u64(u64::from_le_bytes(xof[off2 + 8..off2 + 16].try_into().unwrap()));
-        z2[i] = Fp64Ext2::new(d0, d1);
+    pub fn decode_z_s(&self) -> Result<Vec<i64>, WireError> {
+        decode_zs(self.flags, &self.z_s_coded)
     }
-    (z1, z2)
-}
-
-/// Evaluates the multilinear extension $\hat{W}(\boldsymbol{\zeta})$ over
-/// $\mathbb{F}_{p^2}$ using standard little-endian variable ordering
-/// ($x_0$ = LSB of index $w$, $x_{22}$ = MSB of index $w$, matching `eq` tensor folding).
-///
-/// Factored form for sparse/zero-padded slots: when `w` is a slice of length $2^{n_{\text{vars}}}$
-/// ($n_{\text{vars}} \le 23$), evaluates $\sum_{w} W_w \cdot \text{eq}(\boldsymbol{\zeta}, w)$.
-pub fn eval_multilinear_w(w: &[u64], point: &[Fp64Ext2]) -> Fp64Ext2 {
-    let n_vars = point.len();
-    assert_eq!(w.len(), 1usize << n_vars);
-    let mut cur: Vec<Fp64Ext2> = w
-        .iter()
-        .map(|&v| Fp64Ext2::from_base(Fp64::from_u64(v)))
-        .collect();
-    for &r in point {
-        let half = cur.len() / 2;
-        for j in 0..half {
-            let a = cur[2 * j];
-            let b = cur[2 * j + 1];
-            // (1 - r) * a + r * b = a + r * (b - a)
-            cur[j] = a + r * (b - a);
-        }
-        cur.truncate(half);
-    }
-    cur[0]
-}
-
-/// Factored slot-dot evaluation matching Stage-B `flock-pack`'s decomposition:
-/// `point = [word_vars[0..7], slot_vars[0..n_slot_vars]]` (little-endian index $w = i \cdot 128 + k$),
-/// skipping zero-padded words $k \in [K_{\text{active}}, 128)$.
-pub fn eval_multilinear_w_factored(
-    slots: &[[u64; WORDS_PER_SLOT]],
-    point_word: &[Fp64Ext2; 7],
-    point_slot: &[Fp64Ext2],
-) -> Fp64Ext2 {
-    assert_eq!(slots.len(), 1usize << point_slot.len());
-    // Precompute eq(point_word, k) for k in 0..SLOT_K_ACTIVE
-    let mut eq_word = alloc::vec![Fp64Ext2::ONE; 128];
-    for (bit, &r) in point_word.iter().enumerate() {
-        let one_minus_r = Fp64Ext2::ONE - r;
-        let stride = 1usize << bit;
-        for base in (0..128).step_by(stride * 2) {
-            for j in 0..stride {
-                let v = eq_word[base + j];
-                eq_word[base + j] = v * one_minus_r;
-                eq_word[base + j + stride] = v * r;
-            }
-        }
-    }
-
-    let mut slot_vals = Vec::with_capacity(slots.len());
-    for slot in slots {
-        let mut acc = Fp64Ext2::ZERO;
-        for k in 0..SLOT_K_ACTIVE {
-            if slot[k] != 0 {
-                acc += eq_word[k].mul_base(Fp64::from_u64(slot[k]));
-            }
-        }
-        slot_vals.push(acc);
-    }
-
-    for &r in point_slot {
-        let half = slot_vals.len() / 2;
-        for j in 0..half {
-            let a = slot_vals[2 * j];
-            let b = slot_vals[2 * j + 1];
-            slot_vals[j] = a + r * (b - a);
-        }
-        slot_vals.truncate(half);
-    }
-    slot_vals[0]
 }
 
 #[cfg(test)]
@@ -641,125 +844,199 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dummy_noop_pub_matches_domain_blake3() {
-        let nf0 = *blake3::Hasher::new().update(b"FLUXE-PQ-DUMMY-NF0-V1").finalize().as_bytes();
-        let mut nf1 = nf0;
-        nf1[31] ^= 1;
-        // Just verify DUMMY_NOOP_PUB roundtrips cleanly
+    fn dummy_noop_pub_roundtrips_cleanly() {
         let bytes = DUMMY_NOOP_PUB.to_bytes();
         assert_eq!(bytes.len(), PUBLIC_INPUTS_BYTES);
         assert_eq!(PublicInputs::from_bytes(&bytes).unwrap(), DUMMY_NOOP_PUB);
-        let _ = (nf0, nf1);
     }
 
     #[test]
-    fn fs_ternary_challenge_has_fixed_weight_and_is_deterministic() {
-        let mut h_lat = [0u8; H_LAT_BYTES];
-        for i in 0..H_LAT_COEFFS {
-            let v = Fp64::from_u64((i as u64 + 1).wrapping_mul(0x1234_5678_9ABC_DEF0));
-            h_lat[i * 8..(i + 1) * 8].copy_from_slice(&v.to_u64().to_le_bytes());
-        }
-        let (h_fs, c) = derive_fs_challenge(&DUMMY_NOOP_PUB, &h_lat);
-        let (h_fs2, c2) = derive_fs_challenge(&DUMMY_NOOP_PUB, &h_lat);
-        assert_eq!(h_fs, h_fs2);
-        assert_eq!(c, c2);
+    fn fold255_bijection_and_edge_cases() {
+        let c0 = fold255(&[0u8; 32]);
+        assert!(is_valid_c255(&c0));
+        assert_eq!(c0.iter().map(|&x| x as usize).sum::<usize>(), 0);
 
-        let nonzero: usize = c.iter().filter(|&&x| x != 0).count();
-        let l1: usize = c.iter().map(|&x| x.unsigned_abs() as usize).sum();
-        let l2_sq: usize = c.iter().map(|&x| (x as i32 * x as i32) as usize).sum();
-        assert_eq!(nonzero, CHALLENGE_HAMMING_WEIGHT);
-        assert_eq!(l1, CHALLENGE_HAMMING_WEIGHT);
-        assert_eq!(l2_sq, CHALLENGE_HAMMING_WEIGHT);
-        for &v in &c {
-            assert!(v == -1 || v == 0 || v == 1);
+        let c1 = fold255(&[0xFFu8; 32]);
+        assert_eq!(c1, c0);
+
+        let mut s_a = [0u8; 32];
+        for slot in s_a.iter_mut().take(16) {
+            *slot = 0xFF;
+        }
+        let mut s_b = [0u8; 32];
+        for slot in s_b.iter_mut().skip(16) {
+            *slot = 0xFF;
+        }
+        let ca = fold255(&s_a);
+        let cb = fold255(&s_b);
+        assert!(is_valid_c255(&ca));
+        assert_eq!(ca, cb);
+        assert_eq!(ca[255], 0);
+        assert_eq!(ca.iter().map(|&x| x as usize).sum::<usize>(), 128);
+
+        for idx in 0u8..64 {
+            let s = Shake256::digest::<32>(&[b"FOLD255-TEST".as_slice(), &[idx]].concat());
+            let mut s_comp = [0u8; 32];
+            for i in 0..32 {
+                s_comp[i] = !s[i];
+            }
+            let c_a = fold255(&s);
+            let c_b = fold255(&s_comp);
+            assert!(is_valid_c255(&c_a));
+            assert_eq!(c_a, c_b);
         }
     }
 
     #[test]
-    fn slot_pack_unpack_and_factored_eval_match() {
-        let mut h_lat = [0u8; H_LAT_BYTES];
-        for i in 0..H_LAT_COEFFS {
-            let v = Fp64::from_u64(0xDEAD_BEEF_0000_0000 + i as u64);
-            h_lat[i * 8..(i + 1) * 8].copy_from_slice(&v.to_u64().to_le_bytes());
+    fn a_ring_and_4perm_shake256_fs_determinism() {
+        let a_ring = ARingPrehash::from_seed([0x42u8; 32]);
+        let mut u_labels = [0u64; U_LABEL_COEFFS];
+        for i in 0..U_LABEL_COEFFS {
+            u_labels[i] =
+                ((i as u64).wrapping_mul(0x1234_5678_9ABC)) & ((1u64 << U_LABEL_BITS) - 1);
         }
-        let (_h_fs, c_trits) = derive_fs_challenge(&DUMMY_NOOP_PUB, &h_lat);
-        let z_digest = [0x42u8; Z_DIGEST_BYTES];
-
-        let slot = SlotInput {
-            slot_valid: true,
-            is_dummy_noop: false,
-            version: PROTOCOL_VERSION,
-            pub_inputs: DUMMY_NOOP_PUB,
-            h_lat,
-            c_trits,
-            z_digest,
-        };
-        let words = slot.pack_words().unwrap();
-        for &w in &words {
-            assert!(w <= W_LIMB_MASK);
-        }
-        for &w in &words[SLOT_K_ACTIVE..] {
-            assert_eq!(w, 0);
-        }
-        let unpacked = SlotInput::unpack_words(&words).unwrap();
-        assert_eq!(unpacked, slot);
-
-        // Factored vs dense multilinear eval on 4 slots (2 slot vars + 7 word vars = 9 vars)
-        let slots = [words, words, words, words];
-        let dense: Vec<u64> = slots.iter().flat_map(|s| s.iter().copied()).collect();
-        let (z1, _) = derive_link_points(b"test-seed");
-        let point9 = &z1[0..9];
-        let dense_eval = eval_multilinear_w(&dense, point9);
-        let point_word: [Fp64Ext2; 7] = point9[0..7].try_into().unwrap();
-        let point_slot = &point9[7..9];
-        let factored_eval = eval_multilinear_w_factored(&slots, &point_word, point_slot);
-        assert_eq!(dense_eval, factored_eval);
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn golden_fixtures_roundtrip_match() {
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../golden_fixtures");
-
-        let ring_txt = std::fs::read_to_string(base.join("ring_arithmetic_v1.json")).unwrap();
-        let ring_v: serde_json::Value = serde_json::from_str(&ring_txt).unwrap();
-        assert_eq!(ring_v["modulus_p_dec"], MODULUS.to_string());
-        assert_eq!(ring_v["ext2_irreducible"], "V^2 - 2");
-
-        let fs_txt = std::fs::read_to_string(base.join("fs_transcript_v1.json")).unwrap();
-        let fs_v: serde_json::Value = serde_json::from_str(&fs_txt).unwrap();
-        assert_eq!(fs_v["h_lat_bytes"], H_LAT_BYTES);
-        assert_eq!(fs_v["challenge_hamming_weight"], CHALLENGE_HAMMING_WEIGHT);
-
-        let coup_txt = std::fs::read_to_string(base.join("coupling_layout_v1.json")).unwrap();
-        let coup_v: serde_json::Value = serde_json::from_str(&coup_txt).unwrap();
-        assert_eq!(coup_v["k_active"], SLOT_K_ACTIVE);
-        assert_eq!(coup_v["total_w_words"], TOTAL_W_WORDS);
-
-        let seed_hex = coup_v["transcript_seed_hex"].as_str().unwrap();
-        let seed_bytes: Vec<u8> = (0..seed_hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&seed_hex[i..i + 2], 16).unwrap())
-            .collect();
-        let (z1, z2) = derive_link_points(&seed_bytes);
-        let slots: Vec<[u64; WORDS_PER_SLOT]> = coup_v["synthetic_slots_words"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|arr| {
-                let mut w = [0u64; WORDS_PER_SLOT];
-                for (i, v) in arr.as_array().unwrap().iter().enumerate() {
-                    w[i] = v.as_u64().unwrap();
+        let h_u = a_ring.hash_u_labels(&u_labels);
+        for r in 0..H_U_COEFFS {
+            let mut expected = Fp64::ZERO;
+            for ring_idx in 0..2 {
+                for bit_plane in 0..U_LABEL_BITS {
+                    let s = ring_idx * U_LABEL_BITS + bit_plane;
+                    for t in 0..RING_DIM_256 {
+                        let bit = (u_labels[ring_idx * RING_DIM_256 + t] >> bit_plane) & 1;
+                        if bit != 0 {
+                            let idx = ((r * U_LABEL_CHUNKS + s) * RING_DIM_256 + t) % ARING_BASE_LEN;
+                            expected = expected.add(a_ring.a_base[idx]);
+                        }
+                    }
                 }
-                w
-            })
-            .collect();
-        let y1 = eval_multilinear_w_factored(&slots, &z1[0..7].try_into().unwrap(), &z1[7..10]);
-        let y2 = eval_multilinear_w_factored(&slots, &z2[0..7].try_into().unwrap(), &z2[7..10]);
-        assert_eq!(y1.c0.to_u64(), coup_v["synthetic_y1"][0].as_u64().unwrap());
-        assert_eq!(y1.c1.to_u64(), coup_v["synthetic_y1"][1].as_u64().unwrap());
-        assert_eq!(y2.c0.to_u64(), coup_v["synthetic_y2"][0].as_u64().unwrap());
-        assert_eq!(y2.c1.to_u64(), coup_v["synthetic_y2"][1].as_u64().unwrap());
+            }
+            assert_eq!(h_u[r], expected, "h_U mismatch at row {r}");
+        }
+
+        let h_fold = [
+            Fp64::from_u64(1),
+            Fp64::from_u64(2),
+            Fp64::from_u64(3),
+            Fp64::from_u64(4),
+        ];
+        let (seed_c, c_i) = derive_fs_challenge(&DUMMY_NOOP_PUB, &h_u, &h_fold);
+        assert!(is_valid_c255(&c_i));
+        assert_eq!(fold255(&seed_c), c_i);
+        assert_eq!(FS_MSG_BYTES, 440);
+    }
+
+    #[test]
+    fn zs_gr_k15_roundtrip_and_canonical_rejection() {
+        let mut z_s = vec![0i64; M_S_SCALARS];
+        for (i, slot) in z_s.iter_mut().enumerate() {
+            let v = match i {
+                0 => 0,
+                1 => 250_000,
+                2 => -250_000,
+                3 => 32_767,
+                4 => -32_768,
+                _ => match i % 5 {
+                    0 => 0,
+                    1 => ((i as i64) * 37) % 30_000,
+                    2 => -(((i as i64) * 53) % 30_000),
+                    3 => ((i as i64) * 71) % 60_000,
+                    _ => -(((i as i64) * 97) % 60_000),
+                },
+            };
+            *slot = v;
+        }
+        let (flags, coded) = encode_zs(&z_s).unwrap();
+        assert_eq!(flags, 0);
+        assert!(coded.len() < CLIENT_ZS_RAW_BYTES);
+        let decoded = decode_zs(flags, &coded).unwrap();
+        assert_eq!(decoded, z_s);
+
+        assert!(decode_zs(0x02, &coded).is_err());
+
+        let mut neg_zero = coded.clone();
+        neg_zero[0] |= 0x01;
+        assert!(decode_zs(0, &neg_zero).is_err());
+
+        let mut bad_tail = coded.clone();
+        let last = bad_tail.len() - 1;
+        bad_tail[last] ^= 0x80;
+        assert!(decode_zs(0, &bad_tail).is_err());
+
+        let mut trailing_byte = coded.clone();
+        trailing_byte.push(0);
+        assert!(decode_zs(0, &trailing_byte).is_err());
+
+        let mut overlong = coded.clone();
+        overlong[CLIENT_ZS_SIGNS_BYTES + CLIENT_ZS_LO15_BYTES] = 0xFF;
+        assert!(decode_zs(0, &overlong).is_err());
+
+        let raw = encode_zs_raw(&z_s).unwrap();
+        assert_eq!(decode_zs(FLAG_ZS_RAW, &raw).unwrap(), z_s);
+        let mut bad_raw = vec![0xFFu8; CLIENT_ZS_RAW_BYTES];
+        assert!(decode_zs(FLAG_ZS_RAW, &bad_raw).is_err());
+        bad_raw.push(0);
+        assert!(decode_zs(FLAG_ZS_RAW, &bad_raw).is_err());
+
+        let worst = vec![250_000i64; M_S_SCALARS];
+        let (wf, wc) = encode_zs(&worst).unwrap();
+        assert_eq!(wf, FLAG_ZS_RAW);
+        assert_eq!(wc.len(), CLIENT_ZS_RAW_BYTES);
+        assert_eq!(decode_zs(wf, &wc).unwrap(), worst);
+    }
+
+    #[test]
+    fn client_pq_proof_wire_roundtrip_and_tamper() {
+        let z_s = vec![123i64; M_S_SCALARS];
+        let (flags, z_s_coded) = encode_zs(&z_s).unwrap();
+        let proof = ClientPqProof {
+            version: PROTOCOL_VERSION,
+            flags,
+            reserved: [0u8; 14],
+            digests_bytes: [0u8; CLIENT_DIGESTS_BYTES],
+            t1: vec![Fp64::ONE; CLIENT_T1_COEFFS],
+            r1_row_sc: vec![[Fp64Ext2::ZERO; 3]; CLIENT_R1_ROW_ROUNDS],
+            r1_row_evals: [Fp64Ext2::ZERO; 3],
+            r1_col_sc: vec![[Fp64Ext2::ZERO; 2]; CLIENT_R1_COL_ROUNDS],
+            r1_col_w_eval: Fp64Ext2::ZERO,
+            p1_coeffs: vec![Fp64Ext2::ZERO; CLIENT_P1_COEFFS],
+            u2: vec![Fp64::from_u64(7); CLIENT_U2_COEFFS],
+            r2_sc: vec![[Fp64Ext2::ZERO; 2]; CLIENT_R2_ROUNDS],
+            r2_w_eval: Fp64Ext2::ZERO,
+            p2_coeffs: vec![Fp64Ext2::ZERO; CLIENT_P2_COEFFS],
+            p_s_rest: vec![Fp64Ext2::ZERO; CLIENT_PS_REST_COEFFS],
+            z_0_packed: [0u8; CLIENT_Z0_PACKED_BYTES],
+            z_s_coded,
+            u_hints: vec![0u8; 64],
+        };
+        let bytes = proof.to_bytes().unwrap();
+        assert_eq!(
+            bytes.len(),
+            CLIENT_FIXED_BYTES + proof.z_s_coded.len() + 64
+        );
+        let decoded = ClientPqProof::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, proof);
+
+        let mut bad_ver = bytes.clone();
+        bad_ver[0] = 2;
+        assert_eq!(
+            ClientPqProof::from_bytes(&bad_ver),
+            Err(WireError::UnsupportedVersion)
+        );
+
+        let mut bad_fp = bytes.clone();
+        bad_fp[16..24].copy_from_slice(&MODULUS.to_le_bytes());
+        assert_eq!(
+            ClientPqProof::from_bytes(&bad_fp),
+            Err(WireError::NonCanonicalFieldElement)
+        );
+
+        for pos in [2usize, 15] {
+            let mut bad_res = bytes.clone();
+            bad_res[pos] ^= 0x01;
+            assert_eq!(
+                ClientPqProof::from_bytes(&bad_res),
+                Err(WireError::NonZeroPadding)
+            );
+        }
     }
 }

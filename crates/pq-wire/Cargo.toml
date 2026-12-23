@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Canonical no_std wire types, BLAKE3 FS transcript, 62-bit W_w slot packer, and DUMMY_NOOP_PUB for SPEC-PQ-FLUXE-AGG"
+description = "Canonical no_std wire types, SHAKE256 FS transcript, Poseidon2-Q64 (t=24), A_ring pre-hash, and DUMMY_NOOP_PUB for Fluxe PQ aggregation"
 
 [features]
 default = ["std"]

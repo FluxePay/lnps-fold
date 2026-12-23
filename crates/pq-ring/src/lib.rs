@@ -1,8 +1,8 @@
-//! `pq-ring`: Constant-time algebraic primitives for `SPEC-PQ-FLUXE-AGG`.
+//! `pq-ring`: Constant-time algebraic primitives for Fluxe PQ aggregation.
 //!
 //! - [`Fp64`]: Prime field $\mathbb{F}_p$ with $p = 2^{64} - 59$.
 //! - [`Fp64Ext2`]: Quadratic extension $\mathbb{F}_{p^2} = \mathbb{F}_p[V] / (V^2 - 2)$.
-//! - [`Rq`]: Protocol ring $R_p = \mathbb{Z}_p[X] / (X^{64} + 1)$ using a 3-prime 31-bit
+//! - [`Rq256`]: Protocol ring $R_{p,256} = \mathbb{Z}_p[X] / (X^{256} + 1)$ using a 3-prime 31-bit
 //!   negacyclic NTT exact integer convolution (direct single-pass + automatic 32-bit
 //!   limb-split / Karatsuba + Garner CRT) with SIMD kernels for `wasm32` `simd128`,
 //!   `aarch64` NEON, and `x86_64` AVX2 / AVX-512.
@@ -11,14 +11,11 @@
 
 pub mod fp64;
 pub mod fp64ext2;
-pub mod ntt;
 pub mod ntt256;
-pub mod rq;
 pub mod rq256;
 
 pub use fp64::{Fp64, I_ROOT, MODULUS, OFFSET};
 pub use fp64ext2::Fp64Ext2;
-pub use rq::{RING_DIM, Rq, SINGLE_PASS_LINF_THRESHOLD};
 pub use rq256::{
     RING_DIM_256, Rq256, Rq256LimbNtt, SINGLE_PASS_256_LINF_THRESHOLD, ShortNtt256,
 };
@@ -26,7 +23,6 @@ pub use rq256::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ntt::{scalar, TABLES};
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha20Rng;
 
@@ -98,149 +94,7 @@ mod tests {
     }
 
     #[test]
-    fn x64_plus_1_exact_two_factor_irreducibility_mod_p() {
-        // Since p === 5 (mod 8), (p-1)/4 is odd.
-        // Thus 4 || (p-1), so there exists i with i^2 == -1 mod p, and i is a non-square.
-        let i_root = Fp64::from_u64(I_ROOT);
-        let neg_one = Fp64::ZERO.sub(Fp64::ONE);
-        assert_eq!(i_root.sq(), neg_one);
-
-        // Non-square check: i^((p-1)/2) == -1 mod p
-        assert_eq!(i_root.pow((MODULUS - 1) / 2), neg_one);
-        // Also (-i)^((p-1)/2) == -1 mod p
-        assert_eq!(i_root.neg().pow((MODULUS - 1) / 2), neg_one);
-
-        // By Serret/Rabin criterion for binomial X^{2^k} - a over F_p (p odd):
-        // X^{32} - i is irreducible over F_p iff i is not a 2nd power (since 32 = 2^5 and p === 1 mod 4).
-        // Let's also explicitly verify no roots of X^{32} - i or X^{32} + i exist in F_{p^2}, F_{p^4}, F_{p^8}, F_{p^16}:
-        // Order of i in F_p^* is 4. So order of any root of X^{32} - i is 4 * 32 = 128.
-        // For X^{32} - i to have a factor of degree r <= 16 over F_p, p^r - 1 must be divisible by 128
-        // (actually (p^r - 1) / (p - 1) must make i a 2^k-th power in F_{p^r} for some k >= 1).
-        // Since p === 5 (mod 8):
-        //   p - 1 === 4 (mod 8) -> v_2(p - 1) = 2
-        //   p^2 - 1 = (p-1)(p+1) === 4 * 6 = 24 (mod 16) -> v_2(p^2 - 1) = 3 (only 8 | p^2-1, so only X^2 - i? Wait: 4 * 2 = 8, still not 128!)
-        //   Let's check v_2(p^r - 1) for r = 1..32!
-        //   v_2(p^{16} - 1) = v_2(p^2 - 1) + 3 = 3 + 3 = 6 -> 2^6 = 64 < 128!
-        //   v_2(p^{32} - 1) = 7 -> 128 | (p^{32} - 1)!!
-        // So the multiplicative order 128 divides p^r - 1 ONLY starting at r = 32!
-        // Let's verify in F_p / mod 128 arithmetic directly:
-        let p_mod_128 = MODULUS % 128;
-        let mut pow_p = 1u64;
-        for r in 1..=32 {
-            pow_p = (pow_p * p_mod_128) % 128;
-            if r < 32 {
-                assert_ne!(pow_p, 1, "X^32 +/- i would split at degree {r}!");
-            } else {
-                assert_eq!(pow_p, 1);
-            }
-        }
-        // Hence X^64 + 1 = (X^32 - i)(X^32 + i) has EXACTLY two irreducible degree-32 factors over F_p!
-    }
-
-    #[test]
-    fn ntt_roundtrip_and_kernel_parity() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x4E54_545F_5445_5354);
-        for table in &TABLES {
-            for _ in 0..200 {
-                let mut a = [0u32; RING_DIM];
-                for slot in &mut a {
-                    *slot = rng.gen_range(0..table.q);
-                }
-                let mut a_simd = a;
-                let mut a_scalar = a;
-
-                ntt::ntt_forward(&mut a_simd, table);
-                scalar::ntt_forward(&mut a_scalar, table);
-                assert_eq!(a_simd, a_scalar, "forward NTT kernel mismatch");
-
-                let mut b = [0u32; RING_DIM];
-                for slot in &mut b {
-                    *slot = rng.gen_range(0..table.q);
-                }
-                let mut b_simd = b;
-                let mut b_scalar = b;
-                ntt::ntt_forward(&mut b_simd, table);
-                scalar::ntt_forward(&mut b_scalar, table);
-
-                let mut c_simd = [0u32; RING_DIM];
-                let mut c_scalar = [0u32; RING_DIM];
-                ntt::pointwise_mont_mul(&mut c_simd, &a_simd, &b_simd, table);
-                scalar::pointwise_mont_mul(&mut c_scalar, &a_scalar, &b_scalar, table);
-                assert_eq!(c_simd, c_scalar, "pointwise mont mul mismatch");
-
-                ntt::ntt_inverse_mont(&mut c_simd, table);
-                scalar::ntt_inverse_mont(&mut c_scalar, table);
-                assert_eq!(c_simd, c_scalar, "inverse NTT kernel mismatch");
-
-                // Plain roundtrip check
-                let mut rt = a;
-                scalar::ntt_forward(&mut rt, table);
-                scalar::ntt_inverse_plain(&mut rt, table);
-                assert_eq!(rt, a);
-            }
-        }
-    }
-
-    #[test]
-    fn rq_mul_50000_random_pairs_single_pass_and_limb_split() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x5251_3530_4B5F_5051);
-
-        // 25,000 random pairs in single-pass regime (||b||_inf <= 2^20, full 64-bit a)
-        for idx in 0..25_000 {
-            let mut a_arr = [Fp64::ZERO; RING_DIM];
-            let mut b_arr = [Fp64::ZERO; RING_DIM];
-            for j in 0..RING_DIM {
-                a_arr[j] = Fp64::from_u64(rng.r#gen());
-                let mag: i64 = rng.gen_range(-(1i64 << 20)..=(1i64 << 20));
-                b_arr[j] = Fp64::from_i64(mag);
-            }
-            let a = Rq::from_coeffs(a_arr);
-            let b = Rq::from_coeffs(b_arr);
-
-            let oracle = a.mul_schoolbook_u128(&b);
-            let single = a.mul_single_pass(&b);
-            let auto = a.mul(&b);
-            let split = a.mul_limb_split(&b);
-            assert_eq!(single, oracle, "single-pass mismatch at pair {idx}");
-            assert_eq!(auto, oracle, "auto dispatch mismatch (short) at pair {idx}");
-            assert_eq!(split, oracle, "limb-split mismatch (short) at pair {idx}");
-        }
-
-        // 25,000 random pairs in limb-split regime (both > 2^20: 12,500 with 2-NTT |b|<2^31 and 12,500 full 64-bit x 64-bit Karatsuba)
-        for idx in 0..25_000 {
-            let mut a_arr = [Fp64::ZERO; RING_DIM];
-            let mut b_arr = [Fp64::ZERO; RING_DIM];
-            if idx < 12_500 {
-                // 2-NTT regime: 2^20 < ||b||_inf < 2^31 (e.g. LNPS Gaussian noise)
-                for j in 0..RING_DIM {
-                    a_arr[j] = Fp64::from_u64(rng.r#gen());
-                    let mag: i64 = rng.gen_range(-((1i64 << 31) - 1)..=(1i64 << 31) - 1);
-                    b_arr[j] = Fp64::from_i64(mag);
-                }
-            } else {
-                // 3-NTT Karatsuba regime: full R_p x R_p
-                for j in 0..RING_DIM {
-                    a_arr[j] = Fp64::from_u64(rng.r#gen());
-                    b_arr[j] = Fp64::from_u64(rng.r#gen());
-                }
-            }
-            let a = Rq::from_coeffs(a_arr);
-            let b = Rq::from_coeffs(b_arr);
-
-            let oracle = a.mul_schoolbook_u128(&b);
-            let split = a.mul_limb_split(&b);
-            let auto = a.mul(&b);
-            let kara = Rq::mul_karatsuba_32bit(&a, &b);
-            assert_eq!(split, oracle, "limb-split mismatch at pair {idx}");
-            assert_eq!(auto, oracle, "auto dispatch mismatch (wide) at pair {idx}");
-            assert_eq!(kara, oracle, "karatsuba mismatch at pair {idx}");
-        }
-    }
-
-    #[test]
     fn x256_plus_1_exact_two_factor_irreducibility_mod_p() {
-        // p = 2^64 - 59 === 5 (mod 8) => v_2(p - 1) = 2.
-        // Thus i^2 == -1 mod p exists and is non-square (i^((p-1)/2) == -1 mod p).
         let i_root = Fp64::from_u64(I_ROOT);
         let neg_one = Fp64::ZERO.sub(Fp64::ONE);
         assert_eq!(i_root.sq(), neg_one);
@@ -259,8 +113,6 @@ mod tests {
                 assert_eq!(pow_p, 1);
             }
         }
-        // Hence X^256 + 1 = (X^128 - i)(X^128 + i) has EXACTLY two irreducible degree-128 factors,
-        // and by Lyubashevsky-Seiler every nonzero x with ||x||_inf < sqrt(p/2) (~3.037e9) is invertible.
     }
 
     #[test]
@@ -298,7 +150,6 @@ mod tests {
                 ntt256::scalar::ntt_inverse_mont(&mut c_scalar, table);
                 assert_eq!(c_simd, c_scalar, "ntt256 inverse mont mismatch");
 
-                // Plain roundtrip check (both SIMD and scalar)
                 let mut rt_simd = a;
                 let mut rt_scalar = a;
                 ntt256::ntt_forward(&mut rt_simd, table);
@@ -385,7 +236,7 @@ mod tests {
             assert_eq!(a.mul_sparse_ternary(&pos, &neg), a.mul_schoolbook_u128(&t_rq));
         }
 
-        // 4. Cached limb NTT dot product over 8 rings (matching outer ZK ell = 8)
+        // 4. Cached limb NTT dot product over 8 rings
         let mut row_rq = [Rq256::ZERO; 8];
         let mut row_ntt = [Rq256LimbNtt::from_rq256(&Rq256::ZERO); 8];
         let mut y_ntt = [ShortNtt256::from_i64_slice(&[0i64; RING_DIM_256]); 8];

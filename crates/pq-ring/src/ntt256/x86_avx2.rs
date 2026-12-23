@@ -3,7 +3,29 @@
 use core::arch::x86_64::*;
 
 use super::{N256, PrimeNtt256Table, scalar};
-pub use crate::ntt::x86_avx2::{has_avx2, has_avx512f};
+#[inline]
+pub fn has_avx2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "avx2")
+    }
+}
+
+#[inline]
+pub fn has_avx512f() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "avx512f")
+    }
+}
 
 #[inline(always)]
 unsafe fn add_mod_x8(a: __m256i, b: __m256i, q: __m256i) -> __m256i {

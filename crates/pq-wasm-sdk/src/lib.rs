@@ -1,24 +1,22 @@
 //! `pq-wasm-sdk`: Browser WebWorker + IndexedDB WASM SDK for Fluxe PQ client proof generation.
 //!
 //! Exports:
-//! - `init_matrix_cache(seed_32b)` / `init_matrix_cache_v3(seed_32b)`: Expands public Ajtai matrices
-//!   (`A_1, A_0, A_ring, delta`) via `SHAKE256` XOF and persists verification fingerprints to
-//!   `IndexedDB`, keeping the live instance in WASM memory.
-//! - `prove_shielded_tx` / `prove_shielded_tx_v3`: Non-blocking Promise API executing full
-//!   2-in-2-out CCS + pure-$R_{p,256}^2$ 2-level fold + iterative transport
-//!   + quantized commitment labels + 4-perm `SHAKE256` FS proof generation off the main thread.
-//! - `verify_shielded_tx_sync` / `verify_shielded_tx_v3_sync`: Full non-stubbed verifiers.
+//! - `wasm_protocol_version()` / `protocol_version()`: Canonical wire protocol version.
+//! - `init_matrix_cache(seed_32b)`: Expands public Ajtai matrices (`A_1, A_0, A_ring, delta`)
+//!   via `SHAKE256` XOF and persists verification fingerprints to `IndexedDB`, keeping the live
+//!   instance in WASM memory.
+//! - `prove_shielded_tx` / `prove_shielded_tx_sync`: Non-blocking Promise API (and synchronous
+//!   worker entrypoint) executing full 2-in-2-out CCS + pure-$R_{p,256}^2$ 2-level fold +
+//!   iterative transport + quantized commitment labels + 4-perm `SHAKE256` FS proof generation.
+//! - `verify_shielded_tx` / `verify_shielded_tx_sync`: Full non-stubbed verifier.
 //! - Heap telemetry (`wasm_current_heap_bytes`, `wasm_peak_heap_bytes`, `wasm_linear_memory_bytes`).
 //! - Optional `wasm-threads` feature (`wasm-bindgen-rayon`, `default = []`).
 
 use js_sys::{Array, ArrayBuffer, Object, Promise, Reflect, Uint8Array};
-use pq_lnps_zk::v2::{ClientPublicParamsV2, prove_client_proof_v2, verify_client_proof_v2};
-use pq_lnps_zk::v3::{ClientPublicParamsV3, prove_client_proof_v3, verify_client_proof_v3};
+use pq_lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof};
 use pq_spend_circuit::SpendWitness;
 use pq_wire::shake256::Shake256;
-use pq_wire::v2::{ClientPqProofV2, PROTOCOL_VERSION_V2};
-use pq_wire::v3::{ClientPqProofV3, PROTOCOL_VERSION_V3};
-use pq_wire::{PUBLIC_INPUTS_BYTES, PublicInputs};
+use pq_wire::{ClientPqProof, PROTOCOL_VERSION, PUBLIC_INPUTS_BYTES, PublicInputs};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -109,8 +107,13 @@ pub fn wasm_reset_peak_heap() {
 }
 
 #[wasm_bindgen]
+pub fn protocol_version() -> u8 {
+    PROTOCOL_VERSION
+}
+
+#[wasm_bindgen]
 pub fn wasm_protocol_version() -> u8 {
-    PROTOCOL_VERSION_V2
+    PROTOCOL_VERSION
 }
 
 #[wasm_bindgen]
@@ -128,8 +131,7 @@ pub fn wasm_linear_memory_bytes() -> usize {
 // ---------- Cached Parameters & IndexedDB Persistence ----------
 
 thread_local! {
-    static PP_CACHE: RefCell<Option<ClientPublicParamsV2>> = const { RefCell::new(None) };
-    static PP_CACHE_V3: RefCell<Option<ClientPublicParamsV3>> = const { RefCell::new(None) };
+    static PP_CACHE: RefCell<Option<ClientPublicParams>> = const { RefCell::new(None) };
 }
 
 fn seed_to_hex(seed: &[u8; 32]) -> String {
@@ -179,12 +181,12 @@ fn await_idb_request(req: &web_sys::IdbRequest) -> Promise {
 }
 
 async fn open_matrix_db(factory: &web_sys::IdbFactory) -> Result<web_sys::IdbDatabase, JsValue> {
-    let open_req = factory.open_with_u32("fluxe_pq_cache_v2", 1)?;
+    let open_req = factory.open_with_u32("fluxe_pq_cache", 1)?;
     let upgrade_req = open_req.clone();
     let on_upgrade = Closure::once(Box::new(move |_ev: web_sys::Event| {
         if let Ok(res) = upgrade_req.result() {
             if let Ok(db) = res.dyn_into::<web_sys::IdbDatabase>() {
-                let _ = db.create_object_store("matrix_v2");
+                let _ = db.create_object_store("matrix");
             }
         }
     }) as Box<dyn FnOnce(web_sys::Event)>);
@@ -199,8 +201,8 @@ async fn open_matrix_db(factory: &web_sys::IdbFactory) -> Result<web_sys::IdbDat
 }
 
 async fn idb_get_bytes(db: &web_sys::IdbDatabase, key: &str) -> Result<Option<Vec<u8>>, JsValue> {
-    let tx = db.transaction_with_str_and_mode("matrix_v2", web_sys::IdbTransactionMode::Readonly)?;
-    let store = tx.object_store("matrix_v2")?;
+    let tx = db.transaction_with_str_and_mode("matrix", web_sys::IdbTransactionMode::Readonly)?;
+    let store = tx.object_store("matrix")?;
     let req = store.get(&JsValue::from_str(key))?;
     let res = JsFuture::from(await_idb_request(&req)).await?;
     if res.is_undefined() || res.is_null() {
@@ -213,17 +215,16 @@ async fn idb_get_bytes(db: &web_sys::IdbDatabase, key: &str) -> Result<Option<Ve
 }
 
 async fn idb_put_bytes(db: &web_sys::IdbDatabase, key: &str, data: &[u8]) -> Result<(), JsValue> {
-    let tx =
-        db.transaction_with_str_and_mode("matrix_v2", web_sys::IdbTransactionMode::Readwrite)?;
-    let store = tx.object_store("matrix_v2")?;
+    let tx = db.transaction_with_str_and_mode("matrix", web_sys::IdbTransactionMode::Readwrite)?;
+    let store = tx.object_store("matrix")?;
     let arr = Uint8Array::from(data);
     let req = store.put_with_key(&arr.into(), &JsValue::from_str(key))?;
     let _ = JsFuture::from(await_idb_request(&req)).await?;
     Ok(())
 }
 
-/// Initialize & cache the deterministic Wave-2 public parameters from `seed_32b` (`SHAKE256` XOF),
-/// persisting a metadata + verification fingerprint record in `IndexedDB` (`fluxe_pq_cache_v2`)
+/// Initialize & cache the deterministic client public parameters from `seed_32b` (`SHAKE256` XOF),
+/// persisting a metadata + verification fingerprint record in `IndexedDB` (`fluxe_pq_cache`)
 /// when `indexedDB` is present (browser or `fake-indexeddb` in Node).
 #[wasm_bindgen]
 pub fn init_matrix_cache(seed_32b: &[u8]) -> Promise {
@@ -235,28 +236,23 @@ pub fn init_matrix_cache(seed_32b: &[u8]) -> Promise {
         let seed: [u8; 32] = seed_vec.try_into().unwrap();
         let key = seed_to_hex(&seed);
 
-        let already_loaded = PP_CACHE.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .is_some_and(|pp| pp.seed_32b == seed)
+        let pp = PP_CACHE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if let Some(existing) = borrow.as_ref() {
+                if existing.seed_32b == seed {
+                    return existing.clone();
+                }
+            }
+            let built = ClientPublicParams::from_seed(seed);
+            *borrow = Some(built.clone());
+            built
         });
 
-        let pp = if already_loaded {
-            PP_CACHE.with(|cell| cell.borrow().clone().unwrap())
-        } else {
-            let built = ClientPublicParamsV2::from_seed(seed);
-            PP_CACHE.with(|cell| {
-                *cell.borrow_mut() = Some(built.clone());
-            });
-            built
-        };
-
-        // Persist compact XOF seed + A_ring / delta verification fingerprint into IndexedDB
         if let Some(factory) = get_indexed_db_factory() {
             if let Ok(db) = open_matrix_db(&factory).await {
                 let existing = idb_get_bytes(&db, &key).await.ok().flatten();
                 let mut fp_hasher = Shake256::new();
-                fp_hasher.update(b"FLUXE-PQ-IDB-FP-V2");
+                fp_hasher.update(b"FLUXE-PQ-IDB-FP-V3");
                 fp_hasher.update(&seed);
                 for v in pp.a_ring.a_base.iter().take(64) {
                     fp_hasher.update(&v.to_u64().to_le_bytes());
@@ -306,7 +302,7 @@ pub fn prove_shielded_tx_sync(
         let pp = borrow.as_ref().ok_or_else(|| {
             JsValue::from_str("matrix cache not initialized: call init_matrix_cache(seed) first")
         })?;
-        prove_client_proof_v2(pp, &pub_inputs, &witness, &seed)
+        prove_client_proof(pp, &pub_inputs, &witness, &seed)
             .map_err(|e| JsValue::from_str(&format!("prove failed: {e:?}")))
     })?;
 
@@ -316,7 +312,7 @@ pub fn prove_shielded_tx_sync(
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
-/// Synchronous proof verification entrypoint (uses cached `ClientPublicParamsV2`).
+/// Synchronous proof verification entrypoint (uses cached `ClientPublicParams`).
 #[wasm_bindgen]
 pub fn verify_shielded_tx_sync(
     pub_inputs_bytes: &[u8],
@@ -327,18 +323,24 @@ pub fn verify_shielded_tx_sync(
     }
     let pub_inputs = PublicInputs::from_bytes(pub_inputs_bytes.try_into().unwrap())
         .map_err(|e| JsValue::from_str(&format!("invalid pub_inputs: {e:?}")))?;
-    let proof = ClientPqProofV2::from_bytes(proof_bytes)
+    let proof = ClientPqProof::from_bytes(proof_bytes)
         .map_err(|e| JsValue::from_str(&format!("invalid proof encoding: {e:?}")))?;
     PP_CACHE.with(|cell| {
         let borrow = cell.borrow();
         let pp = borrow.as_ref().ok_or_else(|| {
             JsValue::from_str("matrix cache not initialized: call init_matrix_cache(seed) first")
         })?;
-        match verify_client_proof_v2(&pub_inputs, &proof, pp) {
+        match verify_client_proof(&pub_inputs, &proof, pp) {
             Ok(()) => Ok(true),
             Err(_) => Ok(false),
         }
     })
+}
+
+/// Alias for [`verify_shielded_tx_sync`].
+#[wasm_bindgen]
+pub fn verify_shielded_tx(pub_inputs_bytes: &[u8], proof_bytes: &[u8]) -> Result<bool, JsValue> {
+    verify_shielded_tx_sync(pub_inputs_bytes, proof_bytes)
 }
 
 /// Spawn a single dedicated WebWorker when running inside a Browser `Window` (offloading all proving
@@ -352,7 +354,6 @@ pub fn prove_shielded_tx(
     rng_seed: Vec<u8>,
     worker_module_url: Option<String>,
 ) -> Promise {
-    // Check if running on browser Window with Worker support + explicit or default module URL
     let has_window_worker = web_sys::window().is_some()
         && Reflect::get(&js_sys::global(), &JsValue::from_str("Worker"))
             .map(|v| v.is_function())
@@ -364,7 +365,6 @@ pub fn prove_shielded_tx(
         }
     }
 
-    // Async Promise execution (inside DedicatedWorkerGlobalScope, Node.js, or headless test harness)
     future_to_promise(async move {
         let res = prove_shielded_tx_sync(&witness_json, &pub_inputs_bytes, &rng_seed)?;
         Ok(res.into())
@@ -409,7 +409,10 @@ fn spawn_single_worker_prove(
             return;
         };
         let Ok(blob_url) = web_sys::Url::create_object_url_with_blob(&blob) else {
-            let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("ObjectURL creation failed"));
+            let _ = reject.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("ObjectURL creation failed"),
+            );
             return;
         };
 
@@ -448,7 +451,10 @@ fn spawn_single_worker_prove(
         let w_err = Rc::clone(&worker_rc);
         let blob_url_err = blob_url.clone();
         let on_error = Closure::once(Box::new(move |_ev: web_sys::Event| {
-            let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("WebWorker runtime error"));
+            let _ = reject.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("WebWorker runtime error"),
+            );
             w_err.terminate();
             let _ = web_sys::Url::revoke_object_url(&blob_url_err);
         }) as Box<dyn FnOnce(web_sys::Event)>);
@@ -488,10 +494,12 @@ mod tests {
     static HEAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn native_sdk_roundtrip_smoke() {
+    fn native_sdk_roundtrip_smoke_size_and_heap() {
         let _guard = HEAP_TEST_LOCK.lock().unwrap();
+        let before = CUR_HEAP_BYTES.load(Ordering::Relaxed);
+        PEAK_HEAP_BYTES.store(before, Ordering::Relaxed);
         let seed = [0x42u8; 32];
-        let pp = ClientPublicParamsV2::from_seed(seed);
+        let pp = ClientPublicParams::from_seed(seed);
         let cp = CircuitParams::from_seed(pp.circuit.seed_32b);
         let in0 = NoteWitness {
             value: 500,
@@ -555,232 +563,21 @@ mod tests {
         let (pub_inputs, _) = wit.compute_public_inputs(&cp).unwrap();
         let wit_json = serde_json::to_string(&wit).unwrap();
         let _: SpendWitness = serde_json::from_str(&wit_json).unwrap();
-        let proof = prove_client_proof_v2(&pp, &pub_inputs, &wit, &[0x99u8; 32]).unwrap();
-        verify_client_proof_v2(&pub_inputs, &proof, &pp).unwrap();
-    }
-
-    #[test]
-    fn native_sdk_v3_roundtrip_smoke_size_and_heap() {
-        let _guard = HEAP_TEST_LOCK.lock().unwrap();
-        let before = CUR_HEAP_BYTES.load(Ordering::Relaxed);
-        PEAK_HEAP_BYTES.store(before, Ordering::Relaxed);
-        let baseline = before;
-        let seed = [0x42u8; 32];
-        let pp = ClientPublicParamsV3::from_seed(seed);
-        let cp = CircuitParams::from_seed(pp.circuit.seed_32b);
-        let in0 = NoteWitness {
-            value: 500,
-            asset_id: 1,
-            owner_pk: [0x11u8; 32],
-            rho: [0x22u8; 32],
-            r_cm: [0x33u8; 32],
-        };
-        let in1 = NoteWitness {
-            value: 250,
-            asset_id: 1,
-            owner_pk: [0x44u8; 32],
-            rho: [0x55u8; 32],
-            r_cm: [0x66u8; 32],
-        };
-        let cm0 = cp.ajtai_note_commit(&in0);
-        let cm1 = cp.ajtai_note_commit(&in1);
-        let mut p0_s = [[Fp64::ZERO; 14]; 32];
-        let mut p1_s = [[Fp64::ZERO; 14]; 32];
-        let mut c0 = cm0;
-        let mut c1 = cm1;
-        for lvl in 0..31 {
-            p0_s[lvl] = [Fp64::from_u64((lvl + 1) as u64); 14];
-            p1_s[lvl] = [Fp64::from_u64((lvl + 40) as u64); 14];
-            c0 = cp.ajtai_merkle_compress(&c0, &p0_s[lvl]);
-            c1 = cp.ajtai_merkle_compress(&p1_s[lvl], &c1);
-        }
-        p0_s[31] = c1;
-        p1_s[31] = c0;
-        let wit = SpendWitness {
-            in_notes: [in0, in1],
-            out_notes: [
-                NoteWitness {
-                    value: 400,
-                    asset_id: 1,
-                    owner_pk: [0x77u8; 32],
-                    rho: [0x88u8; 32],
-                    r_cm: [0x99u8; 32],
-                },
-                NoteWitness {
-                    value: 340,
-                    asset_id: 1,
-                    owner_pk: [0xAAu8; 32],
-                    rho: [0xBBu8; 32],
-                    r_cm: [0xCCu8; 32],
-                },
-            ],
-            nk: [[0x01u8; 32], [0x02u8; 32]],
-            merkle_paths: [
-                MerklePath {
-                    siblings: p0_s.to_vec(),
-                    dir_bits: [0u8; 32],
-                },
-                MerklePath {
-                    siblings: p1_s.to_vec(),
-                    dir_bits: [1u8; 32],
-                },
-            ],
-            fee: 10,
-        };
-        let (pub_inputs, _) = wit.compute_public_inputs(&cp).unwrap();
-        let proof = prove_client_proof_v3(&pp, &pub_inputs, &wit, &[0x99u8; 32]).unwrap();
+        let proof = prove_client_proof(&pp, &pub_inputs, &wit, &[0x99u8; 32]).unwrap();
         let bytes = proof.to_bytes().unwrap();
-        let decoded = ClientPqProofV3::from_bytes(&bytes).unwrap();
-        verify_client_proof_v3(&pub_inputs, &decoded, &pp).unwrap();
+        let decoded = ClientPqProof::from_bytes(&bytes).unwrap();
+        verify_client_proof(&pub_inputs, &decoded, &pp).unwrap();
 
         let peak = PEAK_HEAP_BYTES.load(Ordering::Relaxed);
-        let after = CUR_HEAP_BYTES.load(Ordering::Relaxed);
-        eprintln!(
-            "V3 SDK proof size={} B ({:.2} KiB), heap before={} after={} peak={} (baseline={})",
-            bytes.len(),
-            (bytes.len() as f64) / 1024.0,
-            before,
-            after,
-            peak,
-            baseline
+        assert!(
+            bytes.len() < 68_000,
+            "unexpected large proof: {} B",
+            bytes.len()
         );
-        assert!(bytes.len() < 68_000, "unexpected large V3 proof: {} B", bytes.len());
-        assert!(peak <= 16 * 1024 * 1024, "peak heap exceeded 16 MiB: {} B", peak);
+        assert!(
+            peak <= 16 * 1024 * 1024,
+            "peak heap exceeded 16 MiB: {} B",
+            peak
+        );
     }
-}
-
-#[wasm_bindgen]
-pub fn wasm_protocol_version_v3() -> u8 {
-    PROTOCOL_VERSION_V3
-}
-
-/// Initialize/cache Wave-3 client public parameters in WASM memory and persist fingerprint to IndexedDB.
-#[wasm_bindgen]
-pub fn init_matrix_cache_v3(seed_32b: &[u8]) -> Promise {
-    let seed_vec = seed_32b.to_vec();
-    future_to_promise(async move {
-        if seed_vec.len() != 32 {
-            return Err(JsValue::from_str("seed_32b must be exactly 32 bytes"));
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&seed_vec);
-        let key = seed_to_hex(&seed);
-
-        let pp = PP_CACHE_V3.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            if let Some(existing) = borrow.as_ref() {
-                if existing.seed_32b == seed {
-                    return existing.clone();
-                }
-            }
-            let built = ClientPublicParamsV3::from_seed(seed);
-            *borrow = Some(built.clone());
-            built
-        });
-
-        if let Some(factory) = get_indexed_db_factory() {
-            if let Ok(db) = open_matrix_db(&factory).await {
-                let idb_key = format!("v3_{key}");
-                let existing = idb_get_bytes(&db, &idb_key).await.ok().flatten();
-                let mut fp_hasher = Shake256::new();
-                fp_hasher.update(b"FLUXE-PQ-IDB-FP-V3");
-                fp_hasher.update(&seed);
-                for v in pp.a_ring.a_base.iter().take(64) {
-                    fp_hasher.update(&v.to_u64().to_le_bytes());
-                }
-                for v in pp.delta[0].coeffs.iter().take(16) {
-                    fp_hasher.update(&v.to_u64().to_le_bytes());
-                }
-                let mut fingerprint = [0u8; 32];
-                fp_hasher.finalize_xof().read(&mut fingerprint);
-                let expected_blob: Vec<u8> = [seed.as_slice(), fingerprint.as_slice()].concat();
-                if existing.as_deref() != Some(expected_blob.as_slice()) {
-                    let _ = idb_put_bytes(&db, &idb_key, &expected_blob).await;
-                }
-                db.close();
-            }
-        }
-
-        Ok(JsValue::from_str(&key))
-    })
-}
-
-/// Synchronous Wave-3 proving entrypoint (`ClientPqProofV3`).
-#[wasm_bindgen]
-pub fn prove_shielded_tx_v3_sync(
-    witness_json: &str,
-    pub_inputs_bytes: &[u8],
-    rng_seed: &[u8],
-) -> Result<Uint8Array, JsValue> {
-    if pub_inputs_bytes.len() != PUBLIC_INPUTS_BYTES {
-        return Err(JsValue::from_str("pub_inputs_bytes must be 168 bytes"));
-    }
-    if rng_seed.len() != 32 {
-        return Err(JsValue::from_str("rng_seed must be 32 bytes"));
-    }
-    let witness: SpendWitness = serde_json::from_str(witness_json)
-        .map_err(|e| JsValue::from_str(&format!("invalid witness json: {e}")))?;
-    let pub_inputs = PublicInputs::from_bytes(
-        pub_inputs_bytes
-            .try_into()
-            .map_err(|_| JsValue::from_str("invalid pub_inputs length"))?,
-    )
-    .map_err(|e| JsValue::from_str(&format!("invalid pub_inputs: {e:?}")))?;
-    let seed: [u8; 32] = rng_seed.try_into().unwrap();
-
-    let proof = PP_CACHE_V3.with(|cell| {
-        let borrow = cell.borrow();
-        let pp = borrow.as_ref().ok_or_else(|| {
-            JsValue::from_str(
-                "v3 matrix cache not initialized: call init_matrix_cache_v3(seed) first",
-            )
-        })?;
-        prove_client_proof_v3(pp, &pub_inputs, &witness, &seed)
-            .map_err(|e| JsValue::from_str(&format!("prove v3 failed: {e:?}")))
-    })?;
-
-    let bytes = proof
-        .to_bytes()
-        .map_err(|e| JsValue::from_str(&format!("proof v3 serialization failed: {e:?}")))?;
-    Ok(Uint8Array::from(bytes.as_slice()))
-}
-
-/// Synchronous Wave-3 verification entrypoint (`ClientPqProofV3`).
-#[wasm_bindgen]
-pub fn verify_shielded_tx_v3_sync(
-    pub_inputs_bytes: &[u8],
-    proof_bytes: &[u8],
-) -> Result<bool, JsValue> {
-    if pub_inputs_bytes.len() != PUBLIC_INPUTS_BYTES {
-        return Err(JsValue::from_str("pub_inputs_bytes must be 168 bytes"));
-    }
-    let pub_inputs = PublicInputs::from_bytes(pub_inputs_bytes.try_into().unwrap())
-        .map_err(|e| JsValue::from_str(&format!("invalid pub_inputs: {e:?}")))?;
-    let proof = ClientPqProofV3::from_bytes(proof_bytes)
-        .map_err(|e| JsValue::from_str(&format!("invalid v3 proof encoding: {e:?}")))?;
-    PP_CACHE_V3.with(|cell| {
-        let borrow = cell.borrow();
-        let pp = borrow.as_ref().ok_or_else(|| {
-            JsValue::from_str(
-                "v3 matrix cache not initialized: call init_matrix_cache_v3(seed) first",
-            )
-        })?;
-        match verify_client_proof_v3(&pub_inputs, &proof, pp) {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
-        }
-    })
-}
-
-/// Async Wave-3 proving Promise API (runs inside current Worker/Node context).
-#[wasm_bindgen]
-pub fn prove_shielded_tx_v3(
-    witness_json: String,
-    pub_inputs_bytes: Vec<u8>,
-    rng_seed: Vec<u8>,
-) -> Promise {
-    future_to_promise(async move {
-        let out = prove_shielded_tx_v3_sync(&witness_json, &pub_inputs_bytes, &rng_seed)?;
-        Ok(out.into())
-    })
 }
