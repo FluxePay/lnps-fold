@@ -13,6 +13,7 @@
 extern crate alloc;
 
 pub mod v2;
+pub mod v3;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -549,7 +550,7 @@ fn balanced_decompose(vals: &[i64], base: i64, num_digits: usize) -> Vec<Vec<i64
 /// In-place multilinear equality evaluation table `eq(r, .)` into `out` (`out.len() == 2^{r.len()}`).
 /// Convention: `r[0]` is MSB (`x_0`), `r[k-1]` is LSB (`x_{k-1}`).
 /// Uses `v * (1 - r) = v - v * r` to halve the number of `Fp64Ext2` multiplications.
-fn eq_table_into(r: &[Fp64Ext2], out: &mut [Fp64Ext2]) {
+pub fn eq_table_into(r: &[Fp64Ext2], out: &mut [Fp64Ext2]) {
     debug_assert_eq!(out.len(), 1usize << r.len());
     out[0] = Fp64Ext2::ONE;
     let mut cur_len = 1usize;
@@ -1305,7 +1306,7 @@ pub fn prove_fold(
     })
 }
 
-const SPEND_CCS_NUM_EXPLICIT: usize = 1297;
+pub const SPEND_CCS_NUM_EXPLICIT: usize = 1297;
 const REG1_FULL_BLOCKS: usize = layout::NUM_BINARY_VARS / MACRO_BLOCK_BITS; // 29
 const REG1_REM_BITS: usize = layout::NUM_BINARY_VARS % MACRO_BLOCK_BITS; // 4013
 const REG1_TAIL_BITS: usize = MACRO_BLOCK_BITS - REG1_REM_BITS; // 83
@@ -1405,6 +1406,229 @@ fn dot14_pair(
             Fp64::from_u128(r1_lo + r1_hi * off),
         ),
     )
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_512_presplit_avx2(
+    a_lo: &[u64; HASH_BITS],
+    a_hi: &[u64; HASH_BITS],
+    x0_lo: &[u64; HASH_BITS],
+    x0_hi: &[u64; HASH_BITS],
+    x1_lo: &[u64; HASH_BITS],
+    x1_hi: &[u64; HASH_BITS],
+) -> (Fp64, Fp64) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let m32 = _mm256_set1_epi64x(0xFFFF_FFFFi64);
+        let mut s0_0 = _mm256_setzero_si256();
+        let mut s1_0 = _mm256_setzero_si256();
+        let mut s2_0 = _mm256_setzero_si256();
+        let mut s3_0 = _mm256_setzero_si256();
+
+        let mut s0_1 = _mm256_setzero_si256();
+        let mut s1_1 = _mm256_setzero_si256();
+        let mut s2_1 = _mm256_setzero_si256();
+        let mut s3_1 = _mm256_setzero_si256();
+
+        let mut k = 0usize;
+        while k < HASH_BITS {
+            let alo = _mm256_loadu_si256(a_lo.as_ptr().add(k) as *const __m256i);
+            let ahi = _mm256_loadu_si256(a_hi.as_ptr().add(k) as *const __m256i);
+
+            let xlo = _mm256_loadu_si256(x0_lo.as_ptr().add(k) as *const __m256i);
+            let xhi = _mm256_loadu_si256(x0_hi.as_ptr().add(k) as *const __m256i);
+            let p0 = _mm256_mul_epu32(alo, xlo);
+            let p1 = _mm256_mul_epu32(alo, xhi);
+            let p2 = _mm256_mul_epu32(ahi, xlo);
+            let p3 = _mm256_mul_epu32(ahi, xhi);
+            s0_0 = _mm256_add_epi64(s0_0, _mm256_and_si256(p0, m32));
+            let t1_0 = _mm256_add_epi64(_mm256_and_si256(p1, m32), _mm256_and_si256(p2, m32));
+            let t2_0 = _mm256_add_epi64(_mm256_srli_epi64(p1, 32), _mm256_srli_epi64(p2, 32));
+            s1_0 = _mm256_add_epi64(s1_0, _mm256_add_epi64(_mm256_srli_epi64(p0, 32), t1_0));
+            s2_0 = _mm256_add_epi64(s2_0, _mm256_add_epi64(_mm256_and_si256(p3, m32), t2_0));
+            s3_0 = _mm256_add_epi64(s3_0, _mm256_srli_epi64(p3, 32));
+
+            let ylo = _mm256_loadu_si256(x1_lo.as_ptr().add(k) as *const __m256i);
+            let yhi = _mm256_loadu_si256(x1_hi.as_ptr().add(k) as *const __m256i);
+            let q0 = _mm256_mul_epu32(alo, ylo);
+            let q1 = _mm256_mul_epu32(alo, yhi);
+            let q2 = _mm256_mul_epu32(ahi, ylo);
+            let q3 = _mm256_mul_epu32(ahi, yhi);
+            s0_1 = _mm256_add_epi64(s0_1, _mm256_and_si256(q0, m32));
+            let t1_1 = _mm256_add_epi64(_mm256_and_si256(q1, m32), _mm256_and_si256(q2, m32));
+            let t2_1 = _mm256_add_epi64(_mm256_srli_epi64(q1, 32), _mm256_srli_epi64(q2, 32));
+            s1_1 = _mm256_add_epi64(s1_1, _mm256_add_epi64(_mm256_srli_epi64(q0, 32), t1_1));
+            s2_1 = _mm256_add_epi64(s2_1, _mm256_add_epi64(_mm256_and_si256(q3, m32), t2_1));
+            s3_1 = _mm256_add_epi64(s3_1, _mm256_srli_epi64(q3, 32));
+
+            k += 4;
+        }
+
+        #[inline(always)]
+        unsafe fn hsum_reduce(s0: __m256i, s1: __m256i, s2: __m256i, s3: __m256i) -> Fp64 {
+            let mut t0 = [0u64; 4];
+            let mut t1 = [0u64; 4];
+            let mut t2 = [0u64; 4];
+            let mut t3 = [0u64; 4];
+            unsafe {
+                _mm256_storeu_si256(t0.as_mut_ptr() as *mut __m256i, s0);
+                _mm256_storeu_si256(t1.as_mut_ptr() as *mut __m256i, s1);
+                _mm256_storeu_si256(t2.as_mut_ptr() as *mut __m256i, s2);
+                _mm256_storeu_si256(t3.as_mut_ptr() as *mut __m256i, s3);
+            }
+            let h0 = (t0[0] + t0[1] + t0[2] + t0[3]) as u128;
+            let h1 = (t1[0] + t1[1] + t1[2] + t1[3]) as u128;
+            let h2 = (t2[0] + t2[1] + t2[2] + t2[3]) as u128;
+            let h3 = (t3[0] + t3[1] + t3[2] + t3[3]) as u128;
+            let off = pq_ring::OFFSET as u128;
+            Fp64::from_u128(h0 + (h1 << 32) + off * h2 + off * (h3 << 32))
+        }
+
+        (hsum_reduce(s0_0, s1_0, s2_0, s3_0), hsum_reduce(s0_1, s1_1, s2_1, s3_1))
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn eval_merkle_paths_avx2(
+    eq_rx_reg2: &[Fp64Ext2; SPEND_CCS_NUM_EXPLICIT],
+    eq_rcol: &[Fp64Ext2],
+    merkle_avx: &MerkleAvxSplit,
+) -> (Fp64Ext2, Fp64Ext2, Fp64Ext2, Fp64Ext2) {
+    let mut merkle_dir_acc = Fp64Ext2::ZERO;
+    let mut merkle_b_total = Fp64Ext2::ZERO;
+    let mut merkle_c_total = Fp64Ext2::ZERO;
+    let mut next_acc = Fp64Ext2::ZERO;
+
+    const BLK: usize = 8;
+    let mut bx0_lo = [[0u64; HASH_BITS]; BLK];
+    let mut bx0_hi = [[0u64; HASH_BITS]; BLK];
+    let mut bx1_lo = [[0u64; HASH_BITS]; BLK];
+    let mut bx1_hi = [[0u64; HASH_BITS]; BLK];
+
+    for path in 0..2 {
+        for blk_base in (0..MERKLE_DEPTH).step_by(BLK) {
+            for b in 0..BLK {
+                let level = blk_base + b;
+                let next_off = layout::merkle_next_cur_offset(path, level);
+                let dir_off = layout::merkle_dir_offset(path, level);
+                let row_off = 84 + (path * MERKLE_DEPTH + level) * HASH_FP_ELEMS;
+                let e_slice = &eq_rx_reg2[row_off..row_off + HASH_FP_ELEMS];
+
+                let mut e_sum = Fp64Ext2::ZERO;
+                for (r, &e) in e_slice.iter().enumerate() {
+                    e_sum += e;
+                    next_acc +=
+                        e * dot_ext2_pow2_64(&eq_rcol[next_off + r * 64..next_off + (r + 1) * 64]);
+                }
+                merkle_dir_acc += e_sum * eq_rcol[dir_off];
+
+                let cur_off = layout::merkle_cur_offset(path, level);
+                let sib_off = layout::merkle_sib_offset(path, level);
+                let cur_slice = &eq_rcol[cur_off..cur_off + HASH_BITS];
+                let sib_slice = &eq_rcol[sib_off..sib_off + HASH_BITS];
+                for k in 0..HASH_BITS {
+                    let dk = sib_slice[k] - cur_slice[k];
+                    let dv0 = dk.c0.to_u64();
+                    let dv1 = dk.c1.to_u64();
+                    bx0_lo[b][k] = dv0 & 0xFFFF_FFFF;
+                    bx0_hi[b][k] = dv0 >> 32;
+                    bx1_lo[b][k] = dv1 & 0xFFFF_FFFF;
+                    bx1_hi[b][k] = dv1 >> 32;
+                }
+            }
+            unsafe {
+                for r in 0..HASH_FP_ELEMS {
+                    let dlo = &merkle_avx.diff_lo[r];
+                    let dhi = &merkle_avx.diff_hi[r];
+                    for b in 0..BLK {
+                        let level = blk_base + b;
+                        let er = eq_rx_reg2[84 + (path * MERKLE_DEPTH + level) * HASH_FP_ELEMS + r];
+                        let (b0, b1) = dot_512_presplit_avx2(
+                            dlo,
+                            dhi,
+                            &bx0_lo[b],
+                            &bx0_hi[b],
+                            &bx1_lo[b],
+                            &bx1_hi[b],
+                        );
+                        merkle_b_total += er * Fp64Ext2::new(b0, b1);
+                    }
+                }
+            }
+
+            for b in 0..BLK {
+                let level = blk_base + b;
+                let cur_off = layout::merkle_cur_offset(path, level);
+                let cur_slice = &eq_rcol[cur_off..cur_off + HASH_BITS];
+                for k in 0..HASH_BITS {
+                    let ck = cur_slice[k];
+                    let cv0 = ck.c0.to_u64();
+                    let cv1 = ck.c1.to_u64();
+                    bx0_lo[b][k] = cv0 & 0xFFFF_FFFF;
+                    bx0_hi[b][k] = cv0 >> 32;
+                    bx1_lo[b][k] = cv1 & 0xFFFF_FFFF;
+                    bx1_hi[b][k] = cv1 >> 32;
+                }
+            }
+            unsafe {
+                for r in 0..HASH_FP_ELEMS {
+                    let llo = &merkle_avx.l_lo[r];
+                    let lhi = &merkle_avx.l_hi[r];
+                    for b in 0..BLK {
+                        let level = blk_base + b;
+                        let er = eq_rx_reg2[84 + (path * MERKLE_DEPTH + level) * HASH_FP_ELEMS + r];
+                        let (cl0, cl1) = dot_512_presplit_avx2(
+                            llo,
+                            lhi,
+                            &bx0_lo[b],
+                            &bx0_hi[b],
+                            &bx1_lo[b],
+                            &bx1_hi[b],
+                        );
+                        merkle_c_total += er * Fp64Ext2::new(cl0, cl1);
+                    }
+                }
+            }
+
+            for b in 0..BLK {
+                let level = blk_base + b;
+                let sib_off = layout::merkle_sib_offset(path, level);
+                let sib_slice = &eq_rcol[sib_off..sib_off + HASH_BITS];
+                for k in 0..HASH_BITS {
+                    let sk = sib_slice[k];
+                    let sv0 = sk.c0.to_u64();
+                    let sv1 = sk.c1.to_u64();
+                    bx0_lo[b][k] = sv0 & 0xFFFF_FFFF;
+                    bx0_hi[b][k] = sv0 >> 32;
+                    bx1_lo[b][k] = sv1 & 0xFFFF_FFFF;
+                    bx1_hi[b][k] = sv1 >> 32;
+                }
+            }
+            unsafe {
+                for r in 0..HASH_FP_ELEMS {
+                    let rlo = &merkle_avx.r_lo[r];
+                    let rhi = &merkle_avx.r_hi[r];
+                    for b in 0..BLK {
+                        let level = blk_base + b;
+                        let er = eq_rx_reg2[84 + (path * MERKLE_DEPTH + level) * HASH_FP_ELEMS + r];
+                        let (sr0, sr1) = dot_512_presplit_avx2(
+                            rlo,
+                            rhi,
+                            &bx0_lo[b],
+                            &bx0_hi[b],
+                            &bx1_lo[b],
+                            &bx1_hi[b],
+                        );
+                        merkle_c_total += er * Fp64Ext2::new(sr0, sr1);
+                    }
+                }
+            }
+        }
+    }
+    (merkle_dir_acc, merkle_b_total, merkle_c_total, next_acc)
 }
 
 /// Exact `sum_i vals[i].mul_base(coeffs[i])` with deferred `(lo, hi)` reduction (`len <= 2048`).
@@ -1526,37 +1750,19 @@ fn eval_spend_ccs_const_factored(
     const_eval
 }
 
-/// Direct factored evaluation of `eval_mle(&q1, &r_col) = <q1, eq(r_col)>` without building
-/// `SpendCcs`, `q1`, or the 131,072-element `eq_rx` table!
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_spend_ccs_q1_rcol_factored(
+fn eval_spend_ccs_reg2_q1_inner(
     params: &CircuitParams,
-    r_x_lo: &[Fp64Ext2],
-    r_col_lo: &[Fp64Ext2],
-    eq_x_hi: &[Fp64Ext2; 32],
-    eq_x_lo: &[Fp64Ext2],
-    eq_col_hi: &[Fp64Ext2; 32],
-    eq_col_lo: &[Fp64Ext2],
     eq_rx_reg2: &[Fp64Ext2; SPEND_CCS_NUM_EXPLICIT],
     eq_rcol: &[Fp64Ext2],
     eta: Fp64Ext2,
     eta2: Fp64Ext2,
     a_merkle_l_t: &[[u64; HASH_FP_ELEMS]],
     a_merkle_r_t: &[[u64; HASH_FP_ELEMS]],
+    merkle_avx: &MerkleAvxSplit,
 ) -> Fp64Ext2 {
-    // Region 1: factored sum_{i=0..122,797} eq(r_x, i) * eq(r_col, i) in ~125 muls instead of 122,797!
-    let lo_dot = eval_eq(r_x_lo, r_col_lo);
-    let mut hi_dot = Fp64Ext2::ZERO;
-    for a in 0..REG1_FULL_BLOCKS {
-        hi_dot += eq_x_hi[a] * eq_col_hi[a];
-    }
-    let mut tail_dot = Fp64Ext2::ZERO;
-    for b in REG1_REM_BITS..MACRO_BLOCK_BITS {
-        tail_dot += eq_x_lo[b] * eq_col_lo[b];
-    }
-    let reg1_sum = hi_dot * lo_dot + (eq_x_hi[REG1_FULL_BLOCKS] * eq_col_hi[REG1_FULL_BLOCKS]) * (lo_dot - tail_dot);
-    let mut q1_rcol = reg1_sum * (Fp64Ext2::ONE + eta);
-
+    let mut q1_rcol = Fp64Ext2::ZERO;
     let mut q1_eta2 = Fp64Ext2::ZERO;
     let mut row_idx = 0usize;
 
@@ -1607,41 +1813,97 @@ fn eval_spend_ccs_q1_rcol_factored(
     let mut merkle_dir_acc = Fp64Ext2::ZERO;
     let mut merkle_b_total = Fp64Ext2::ZERO;
     let mut merkle_c_total = Fp64Ext2::ZERO;
-    for path in 0..2 {
-        for level in 0..MERKLE_DEPTH {
-            let cur_off = layout::merkle_cur_offset(path, level);
-            let next_off = layout::merkle_next_cur_offset(path, level);
-            let sib_off = layout::merkle_sib_offset(path, level);
-            let dir_off = layout::merkle_dir_offset(path, level);
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if {
+        extern crate std;
+        std::is_x86_feature_detected!("avx2")
+    } {
+        let (da, bt, ct, na) = unsafe { eval_merkle_paths_avx2(eq_rx_reg2, eq_rcol, merkle_avx) };
+        merkle_dir_acc = da;
+        merkle_b_total = bt;
+        merkle_c_total = ct;
+        q1_eta2 += na;
+        row_idx += 2 * MERKLE_DEPTH * HASH_FP_ELEMS;
+    } else {
+        for path in 0..2 {
+            for level in 0..MERKLE_DEPTH {
+                let cur_off = layout::merkle_cur_offset(path, level);
+                let next_off = layout::merkle_next_cur_offset(path, level);
+                let sib_off = layout::merkle_sib_offset(path, level);
+                let dir_off = layout::merkle_dir_offset(path, level);
 
-            let e_slice = &eq_rx_reg2[row_idx..row_idx + HASH_FP_ELEMS];
-            row_idx += HASH_FP_ELEMS;
+                let e_slice = &eq_rx_reg2[row_idx..row_idx + HASH_FP_ELEMS];
+                row_idx += HASH_FP_ELEMS;
 
-            let mut e_c0 = [0u64; HASH_FP_ELEMS];
-            let mut e_c1 = [0u64; HASH_FP_ELEMS];
-            let mut e_sum = Fp64Ext2::ZERO;
-            for (r, &e) in e_slice.iter().enumerate() {
-                e_c0[r] = e.c0.to_u64();
-                e_c1[r] = e.c1.to_u64();
-                e_sum += e;
-                q1_eta2 += e * dot_ext2_pow2_64(&eq_rcol[next_off + r * 64..next_off + (r + 1) * 64]);
+                let mut e_c0 = [0u64; HASH_FP_ELEMS];
+                let mut e_c1 = [0u64; HASH_FP_ELEMS];
+                let mut e_sum = Fp64Ext2::ZERO;
+                for (r, &e) in e_slice.iter().enumerate() {
+                    e_c0[r] = e.c0.to_u64();
+                    e_c1[r] = e.c1.to_u64();
+                    e_sum += e;
+                    q1_eta2 +=
+                        e * dot_ext2_pow2_64(&eq_rcol[next_off + r * 64..next_off + (r + 1) * 64]);
+                }
+                merkle_dir_acc += e_sum * eq_rcol[dir_off];
+
+                let cur_slice = &eq_rcol[cur_off..cur_off + HASH_BITS];
+                let sib_slice = &eq_rcol[sib_off..sib_off + HASH_BITS];
+                let mut acc_b = Ext2DotAcc::new();
+                let mut acc_c = Ext2DotAcc::new();
+                for k in 0..HASH_BITS {
+                    let (lk, rk) = dot14_pair(&e_c0, &e_c1, &a_merkle_l_t[k], &a_merkle_r_t[k]);
+                    let ck = cur_slice[k];
+                    let sk = sib_slice[k];
+                    acc_b.add_mul(lk - rk, sk - ck);
+                    acc_c.add_mul(lk, ck);
+                    acc_c.add_mul(rk, sk);
+                }
+                merkle_b_total += acc_b.finish();
+                merkle_c_total += acc_c.finish();
             }
-            merkle_dir_acc += e_sum * eq_rcol[dir_off];
+        }
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    {
+        let _ = merkle_avx;
+        for path in 0..2 {
+            for level in 0..MERKLE_DEPTH {
+                let cur_off = layout::merkle_cur_offset(path, level);
+                let next_off = layout::merkle_next_cur_offset(path, level);
+                let sib_off = layout::merkle_sib_offset(path, level);
+                let dir_off = layout::merkle_dir_offset(path, level);
 
-            let cur_slice = &eq_rcol[cur_off..cur_off + HASH_BITS];
-            let sib_slice = &eq_rcol[sib_off..sib_off + HASH_BITS];
-            let mut acc_b = Ext2DotAcc::new();
-            let mut acc_c = Ext2DotAcc::new();
-            for k in 0..HASH_BITS {
-                let (lk, rk) = dot14_pair(&e_c0, &e_c1, &a_merkle_l_t[k], &a_merkle_r_t[k]);
-                let ck = cur_slice[k];
-                let sk = sib_slice[k];
-                acc_b.add_mul(lk - rk, sk - ck);
-                acc_c.add_mul(lk, ck);
-                acc_c.add_mul(rk, sk);
+                let e_slice = &eq_rx_reg2[row_idx..row_idx + HASH_FP_ELEMS];
+                row_idx += HASH_FP_ELEMS;
+
+                let mut e_c0 = [0u64; HASH_FP_ELEMS];
+                let mut e_c1 = [0u64; HASH_FP_ELEMS];
+                let mut e_sum = Fp64Ext2::ZERO;
+                for (r, &e) in e_slice.iter().enumerate() {
+                    e_c0[r] = e.c0.to_u64();
+                    e_c1[r] = e.c1.to_u64();
+                    e_sum += e;
+                    q1_eta2 +=
+                        e * dot_ext2_pow2_64(&eq_rcol[next_off + r * 64..next_off + (r + 1) * 64]);
+                }
+                merkle_dir_acc += e_sum * eq_rcol[dir_off];
+
+                let cur_slice = &eq_rcol[cur_off..cur_off + HASH_BITS];
+                let sib_slice = &eq_rcol[sib_off..sib_off + HASH_BITS];
+                let mut acc_b = Ext2DotAcc::new();
+                let mut acc_c = Ext2DotAcc::new();
+                for k in 0..HASH_BITS {
+                    let (lk, rk) = dot14_pair(&e_c0, &e_c1, &a_merkle_l_t[k], &a_merkle_r_t[k]);
+                    let ck = cur_slice[k];
+                    let sk = sib_slice[k];
+                    acc_b.add_mul(lk - rk, sk - ck);
+                    acc_c.add_mul(lk, ck);
+                    acc_c.add_mul(rk, sk);
+                }
+                merkle_b_total += acc_b.finish();
+                merkle_c_total += acc_c.finish();
             }
-            merkle_b_total += acc_b.finish();
-            merkle_c_total += acc_c.finish();
         }
     }
     q1_rcol += merkle_dir_acc + eta * merkle_b_total;
@@ -1720,21 +1982,138 @@ fn eval_spend_ccs_q1_rcol_factored(
     q1_rcol + q1_eta2 * eta2
 }
 
-struct FoldVerifyScratch {
-    eq_x_lo: Vec<Fp64Ext2>,
-    eq_rcol: Vec<Fp64Ext2>,
-    eq_lo: Vec<Fp64Ext2>,
+/// Fast pure-`Fp64Ext2` evaluator for `SpendCcs` Region-2 `q1_reg2` reusing thread-local
+/// `eq_rcol` and transposed Merkle cache (`zero` Montgomery conversions!).
+pub fn eval_spend_ccs_reg2_q1_pq_cached(
+    params: &CircuitParams,
+    eq_rx_reg2: &[Fp64Ext2; SPEND_CCS_NUM_EXPLICIT],
+    eq_col_hi5: &[Fp64Ext2; 32],
+    eq_col_lo12: &[Fp64Ext2],
+    eta: Fp64Ext2,
+    eta2: Fp64Ext2,
+) -> Fp64Ext2 {
+    with_verify_scratch(|scratch| {
+        scratch.ensure_merkle_cache(params);
+        let end_vars = layout::END_CIRCUIT_VARS;
+        let full_blocks = end_vars / pq_spend_circuit::MACRO_BLOCK_BITS;
+        let rem_vars = end_vars % pq_spend_circuit::MACRO_BLOCK_BITS;
+        for a in 0..full_blocks {
+            let eh = eq_col_hi5[a];
+            let eh_sum = eh.c0.add(eh.c1);
+            let dst = &mut scratch.eq_rcol
+                [a * pq_spend_circuit::MACRO_BLOCK_BITS..(a + 1) * pq_spend_circuit::MACRO_BLOCK_BITS];
+            for (d, &el) in dst.iter_mut().zip(eq_col_lo12.iter()) {
+                let t0 = eh.c0.mul(el.c0);
+                let t1 = eh.c1.mul(el.c1);
+                *d = Fp64Ext2::new(t0.add(t1.double()), eh_sum.mul(el.c0.add(el.c1)).sub(t0).sub(t1));
+            }
+        }
+        if rem_vars > 0 {
+            let eh = eq_col_hi5[full_blocks];
+            let eh_sum = eh.c0.add(eh.c1);
+            let dst =
+                &mut scratch.eq_rcol[full_blocks * pq_spend_circuit::MACRO_BLOCK_BITS..end_vars];
+            for (d, &el) in dst.iter_mut().zip(eq_col_lo12[..rem_vars].iter()) {
+                let t0 = eh.c0.mul(el.c0);
+                let t1 = eh.c1.mul(el.c1);
+                *d = Fp64Ext2::new(t0.add(t1.double()), eh_sum.mul(el.c0.add(el.c1)).sub(t0).sub(t1));
+            }
+        }
+        eval_spend_ccs_reg2_q1_inner(
+            params,
+            eq_rx_reg2,
+            &scratch.eq_rcol,
+            eta,
+            eta2,
+            &scratch.a_merkle_l_t,
+            &scratch.a_merkle_r_t,
+            &scratch.merkle_avx,
+        )
+    })
+}
+
+/// Direct factored evaluation of `eval_mle(&q1, &r_col) = <q1, eq(r_col)>` without building
+/// `SpendCcs`, `q1`, or the 131,072-element `eq_rx` table!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_spend_ccs_q1_rcol_factored(
+    params: &CircuitParams,
+    r_x_lo: &[Fp64Ext2],
+    r_col_lo: &[Fp64Ext2],
+    eq_x_hi: &[Fp64Ext2; 32],
+    eq_x_lo: &[Fp64Ext2],
+    eq_col_hi: &[Fp64Ext2; 32],
+    eq_col_lo: &[Fp64Ext2],
+    eq_rx_reg2: &[Fp64Ext2; SPEND_CCS_NUM_EXPLICIT],
+    eq_rcol: &[Fp64Ext2],
+    eta: Fp64Ext2,
+    eta2: Fp64Ext2,
+    a_merkle_l_t: &[[u64; HASH_FP_ELEMS]],
+    a_merkle_r_t: &[[u64; HASH_FP_ELEMS]],
+    merkle_avx: &MerkleAvxSplit,
+) -> Fp64Ext2 {
+    // Region 1: factored sum_{i=0..122,797} eq(r_x, i) * eq(r_col, i) in ~125 muls instead of 122,797!
+    let lo_dot = eval_eq(r_x_lo, r_col_lo);
+    let mut hi_dot = Fp64Ext2::ZERO;
+    for a in 0..REG1_FULL_BLOCKS {
+        hi_dot += eq_x_hi[a] * eq_col_hi[a];
+    }
+    let mut tail_dot = Fp64Ext2::ZERO;
+    for b in REG1_REM_BITS..MACRO_BLOCK_BITS {
+        tail_dot += eq_x_lo[b] * eq_col_lo[b];
+    }
+    let reg1_sum = hi_dot * lo_dot + (eq_x_hi[REG1_FULL_BLOCKS] * eq_col_hi[REG1_FULL_BLOCKS]) * (lo_dot - tail_dot);
+    let q1_rcol = reg1_sum * (Fp64Ext2::ONE + eta);
+    q1_rcol
+        + eval_spend_ccs_reg2_q1_inner(
+            params,
+            eq_rx_reg2,
+            eq_rcol,
+            eta,
+            eta2,
+            a_merkle_l_t,
+            a_merkle_r_t,
+            merkle_avx,
+        )
+}
+
+pub(crate) struct MerkleAvxSplit {
+    l_lo: Vec<[u64; HASH_BITS]>,
+    l_hi: Vec<[u64; HASH_BITS]>,
+    r_lo: Vec<[u64; HASH_BITS]>,
+    r_hi: Vec<[u64; HASH_BITS]>,
+    diff_lo: Vec<[u64; HASH_BITS]>,
+    diff_hi: Vec<[u64; HASH_BITS]>,
+}
+
+impl MerkleAvxSplit {
+    fn new() -> Self {
+        Self {
+            l_lo: vec![[0u64; HASH_BITS]; HASH_FP_ELEMS],
+            l_hi: vec![[0u64; HASH_BITS]; HASH_FP_ELEMS],
+            r_lo: vec![[0u64; HASH_BITS]; HASH_FP_ELEMS],
+            r_hi: vec![[0u64; HASH_BITS]; HASH_FP_ELEMS],
+            diff_lo: vec![[0u64; HASH_BITS]; HASH_FP_ELEMS],
+            diff_hi: vec![[0u64; HASH_BITS]; HASH_FP_ELEMS],
+        }
+    }
+}
+
+pub(crate) struct FoldVerifyScratch {
+    pub(crate) eq_x_lo: Vec<Fp64Ext2>,
+    pub(crate) eq_rcol: Vec<Fp64Ext2>,
+    pub(crate) eq_lo: Vec<Fp64Ext2>,
     eq_r2_lo: Vec<Fp64Ext2>,
     q_base: Vec<Fp64Ext2>,
     g_base: Vec<Fp64Ext2>,
     cached_circuit_seed: [u8; 32],
     has_merkle_cache: bool,
-    a_merkle_l_t: Vec<[u64; HASH_FP_ELEMS]>,
-    a_merkle_r_t: Vec<[u64; HASH_FP_ELEMS]>,
+    pub(crate) a_merkle_l_t: Vec<[u64; HASH_FP_ELEMS]>,
+    pub(crate) a_merkle_r_t: Vec<[u64; HASH_FP_ELEMS]>,
+    merkle_avx: MerkleAvxSplit,
 }
 
 impl FoldVerifyScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             eq_x_lo: vec![Fp64Ext2::ZERO; MACRO_BLOCK_BITS],
             eq_rcol: vec![Fp64Ext2::ZERO; CCS_NUM_VARS],
@@ -1746,10 +2125,11 @@ impl FoldVerifyScratch {
             has_merkle_cache: false,
             a_merkle_l_t: vec![[0u64; HASH_FP_ELEMS]; HASH_BITS],
             a_merkle_r_t: vec![[0u64; HASH_FP_ELEMS]; HASH_BITS],
+            merkle_avx: MerkleAvxSplit::new(),
         }
     }
 
-    fn ensure_merkle_cache(&mut self, circuit_params: &CircuitParams) {
+    pub(crate) fn ensure_merkle_cache(&mut self, circuit_params: &CircuitParams) {
         if self.has_merkle_cache && self.cached_circuit_seed == circuit_params.seed_32b {
             return;
         }
@@ -1757,8 +2137,17 @@ impl FoldVerifyScratch {
             let row = &circuit_params.a_merkle[r * MERKLE_INPUT_BITS..(r + 1) * MERKLE_INPUT_BITS];
             let (a_l, a_r) = row.split_at(HASH_BITS);
             for k in 0..HASH_BITS {
-                self.a_merkle_l_t[k][r] = a_l[k].to_u64();
-                self.a_merkle_r_t[k][r] = a_r[k].to_u64();
+                let lv = a_l[k].to_u64();
+                let rv = a_r[k].to_u64();
+                let dv = a_l[k].sub(a_r[k]).to_u64();
+                self.a_merkle_l_t[k][r] = lv;
+                self.a_merkle_r_t[k][r] = rv;
+                self.merkle_avx.l_lo[r][k] = lv & 0xFFFF_FFFF;
+                self.merkle_avx.l_hi[r][k] = lv >> 32;
+                self.merkle_avx.r_lo[r][k] = rv & 0xFFFF_FFFF;
+                self.merkle_avx.r_hi[r][k] = rv >> 32;
+                self.merkle_avx.diff_lo[r][k] = dv & 0xFFFF_FFFF;
+                self.merkle_avx.diff_hi[r][k] = dv >> 32;
             }
         }
         self.cached_circuit_seed = circuit_params.seed_32b;
@@ -1878,6 +2267,7 @@ fn verify_fold_skeleton_with_scratch(
         eta2,
         &scratch.a_merkle_l_t,
         &scratch.a_merkle_r_t,
+        &scratch.merkle_avx,
     );
     if col_final_claim != q1_rcol * proof.r1_col_w_eval {
         return Err(FoldError::SumcheckFailed(4));
@@ -2044,13 +2434,7 @@ fn verify_fold_skeleton_with_scratch(
     })
 }
 
-/// Non-stubbed verifier for the 2-round `SuperNeo` fold proof.
-pub fn verify_fold_skeleton(
-    circuit_params: &CircuitParams,
-    fold_params: &FoldParams,
-    pub_inputs: &PublicInputs,
-    proof: &FoldProof,
-) -> Result<FoldVerifierOutput, FoldError> {
+pub(crate) fn with_verify_scratch<R>(f: impl FnOnce(&mut FoldVerifyScratch) -> R) -> R {
     #[cfg(feature = "std")]
     {
         extern crate std;
@@ -2060,14 +2444,26 @@ pub fn verify_fold_skeleton(
         }
         VERIFY_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            verify_fold_skeleton_with_scratch(circuit_params, fold_params, pub_inputs, proof, &mut scratch)
+            f(&mut scratch)
         })
     }
     #[cfg(not(feature = "std"))]
     {
         let mut scratch = FoldVerifyScratch::new();
-        verify_fold_skeleton_with_scratch(circuit_params, fold_params, pub_inputs, proof, &mut scratch)
+        f(&mut scratch)
     }
+}
+
+/// Non-stubbed verifier for the 2-round `SuperNeo` fold proof.
+pub fn verify_fold_skeleton(
+    circuit_params: &CircuitParams,
+    fold_params: &FoldParams,
+    pub_inputs: &PublicInputs,
+    proof: &FoldProof,
+) -> Result<FoldVerifierOutput, FoldError> {
+    with_verify_scratch(|scratch| {
+        verify_fold_skeleton_with_scratch(circuit_params, fold_params, pub_inputs, proof, scratch)
+    })
 }
 
 /// Silence unused CCS_NUM_CONS warning when checking constants.
@@ -2267,6 +2663,7 @@ mod tests {
             eta2,
             &scratch.a_merkle_l_t,
             &scratch.a_merkle_r_t,
+            &scratch.merkle_avx,
         );
 
         assert_eq!(const_fast, const_ref, "const_eval mismatch");

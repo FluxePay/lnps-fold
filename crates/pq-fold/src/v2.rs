@@ -22,8 +22,8 @@ use pq_wire::poseidon2::{Poseidon2Params, Poseidon2Sponge};
 use pq_wire::shake256::Shake256;
 
 use crate::{
-    Ext2DotAcc, FoldError, FoldVerifyScratch, SPEND_CCS_NUM_EXPLICIT, eq_table, eq_table_into,
-    eval_eq, eval_spend_ccs_const_factored, eval_spend_ccs_q1_rcol_factored, fill_eq_rx_reg2,
+    Ext2DotAcc, FoldError, SPEND_CCS_NUM_EXPLICIT, eq_table, eq_table_into, eval_eq,
+    eval_spend_ccs_const_factored, eval_spend_ccs_q1_rcol_factored, fill_eq_rx_reg2,
 };
 
 pub const RANK_V2: usize = 2; // 2 * 256 = 512 rows everywhere
@@ -417,6 +417,76 @@ pub fn transpose_a1_weights(a1: &[Rq256], weights: &[Fp64Ext2; ROWS_V2]) -> Vec<
     q
 }
 
+/// Fast `Rq256` Karatsuba evaluation of `<beta_weights, (sum_c eq2_ring[c] * A_1[., c]) * eq2_coeff>`
+/// replacing `131,072` `Ext2` reductions + `256^2` schoolbook loops with deferred `u128` accumulation + `6` NTTs.
+pub fn eval_q2_a1_factored(
+    a1: &[Rq256],
+    beta_weights: &[Fp64Ext2],
+    eq2_ring: &[Fp64Ext2],
+    eq2_coeff: &[Fp64Ext2],
+) -> Fp64Ext2 {
+    debug_assert_eq!(a1.len(), RANK_V2 * M1_RINGS);
+    debug_assert_eq!(beta_weights.len(), ROWS_V2);
+    debug_assert_eq!(eq2_ring.len(), M1_RINGS);
+    debug_assert_eq!(eq2_coeff.len(), RING_DIM_256);
+
+    let mut b0 = [Fp64::ZERO; RING_DIM_256];
+    let mut b1 = [Fp64::ZERO; RING_DIM_256];
+    for j in 0..RING_DIM_256 {
+        b0[j] = eq2_coeff[j].c0;
+        b1[j] = eq2_coeff[j].c1;
+    }
+    let rb0 = Rq256::from_coeffs(b0);
+    let rb1 = Rq256::from_coeffs(b1);
+    let rbsum = rb0.add(&rb1);
+
+    let off = pq_ring::OFFSET as u128;
+    let mut part1 = Fp64Ext2::ZERO;
+    for r in 0..RANK_V2 {
+        let mut c0_lo = [0u128; RING_DIM_256];
+        let mut c0_hi = [0u128; RING_DIM_256];
+        let mut c1_lo = [0u128; RING_DIM_256];
+        let mut c1_hi = [0u128; RING_DIM_256];
+        let a_row = &a1[r * M1_RINGS..(r + 1) * M1_RINGS];
+        for c in 0..M1_RINGS {
+            let e0 = eq2_ring[c].c0.to_u64() as u128;
+            let e1 = eq2_ring[c].c1.to_u64() as u128;
+            let ac = &a_row[c].coeffs;
+            for j in 0..RING_DIM_256 {
+                let av = ac[j].to_u64() as u128;
+                let p0 = e0 * av;
+                c0_lo[j] += p0 as u64 as u128;
+                c0_hi[j] += p0 >> 64;
+                let p1 = e1 * av;
+                c1_lo[j] += p1 as u64 as u128;
+                c1_hi[j] += p1 >> 64;
+            }
+        }
+        let mut a0 = [Fp64::ZERO; RING_DIM_256];
+        let mut a1_c = [Fp64::ZERO; RING_DIM_256];
+        for j in 0..RING_DIM_256 {
+            a0[j] = Fp64::from_u128(c0_lo[j] + c0_hi[j] * off);
+            a1_c[j] = Fp64::from_u128(c1_lo[j] + c1_hi[j] * off);
+        }
+        let ra0 = Rq256::from_coeffs(a0);
+        let ra1 = Rq256::from_coeffs(a1_c);
+        let p00 = ra0.mul(&rb0);
+        let p11 = ra1.mul(&rb1);
+        let psum = ra0.add(&ra1).mul(&rbsum);
+
+        let bw = &beta_weights[r * RING_DIM_256..(r + 1) * RING_DIM_256];
+        let mut acc = Ext2DotAcc::new();
+        for i in 0..RING_DIM_256 {
+            let a = p00.coeffs[i];
+            let b = p11.coeffs[i];
+            let prod = Fp64Ext2::new(a.add(b).add(b), psum.coeffs[i].sub(a).sub(b));
+            acc.add_mul(bw[i], prod);
+        }
+        part1 += acc.finish();
+    }
+    part1
+}
+
 /// Fast factored verifier evaluation of `q2(r2_col) = <transpose_a1(beta) + transpose_s64(eq1_lo, delta1), eq(r2_col)>`
 /// in O(M1_RINGS * 256) without materializing `q2` (`32,768` Ext2)!
 fn eval_q2_at_r2col_factored(
@@ -431,33 +501,7 @@ fn eval_q2_at_r2col_factored(
     eq_table_into(&r2_col[0..7], &mut eq2_ring);
     eq_table_into(&r2_col[7..15], &mut eq2_coeff);
 
-    // Part 1: <beta_weights, A_1 * (eq2_ring (x) eq2_coeff)>
-    // Combine A_1 rows across rings first: a_comb[r] = sum_{c=0..128} eq2_ring[c] * A_1[r, c]
-    let mut part1 = Fp64Ext2::ZERO;
-    for r in 0..RANK_V2 {
-        let mut a_comb = [Fp64Ext2::ZERO; RING_DIM_256];
-        let a_row = &a1[r * M1_RINGS..(r + 1) * M1_RINGS];
-        for c in 0..M1_RINGS {
-            let er = eq2_ring[c];
-            let ac = &a_row[c].coeffs;
-            for j in 0..RING_DIM_256 {
-                a_comb[j] += er.mul_base(ac[j]);
-            }
-        }
-        // Negacyclic product a_comb * eq2_coeff dotted with beta_weights[r*256..]
-        let bw = &beta_weights[r * RING_DIM_256..(r + 1) * RING_DIM_256];
-        for i in 0..RING_DIM_256 {
-            let mut acc_p = Ext2DotAcc::new();
-            let mut acc_n = Ext2DotAcc::new();
-            for j in 0..=i {
-                acc_p.add_mul(a_comb[i - j], eq2_coeff[j]);
-            }
-            for j in (i + 1)..RING_DIM_256 {
-                acc_n.add_mul(a_comb[RING_DIM_256 + i - j], eq2_coeff[j]);
-            }
-            part1 += bw[i] * (acc_p.finish() - acc_n.finish());
-        }
-    }
+    let part1 = eval_q2_a1_factored(a1, beta_weights, &eq2_ring, &eq2_coeff);
 
     // Part 2: <transpose_s64(eq1_ring (x) eq1_coeff, delta1_pows), eq2_ring (x) eq2_coeff>
     //       = <eq1_ring, eq2_ring> * <transpose_s64(eq1_coeff, delta1_pows), eq2_coeff>
@@ -1041,211 +1085,245 @@ pub fn verify_fold_v2_skeleton(
         return Err(FoldError::MalformedProof);
     }
 
-    let mut scratch = FoldVerifyScratch::new();
-    scratch.ensure_merkle_cache(circuit_params);
+    crate::with_verify_scratch(|scratch| {
+        scratch.ensure_merkle_cache(circuit_params);
 
-    let mut transcript = FoldTranscriptV2::new(
-        fold_params.poseidon2.clone(),
-        &circuit_params.seed_32b,
-        &fold_params.seed_32b,
-        pub_inputs,
-        &proof.digests,
-    );
+        let mut transcript = FoldTranscriptV2::new(
+            fold_params.poseidon2.clone(),
+            &circuit_params.seed_32b,
+            &fold_params.seed_32b,
+            pub_inputs,
+            &proof.digests,
+        );
 
-    // 1. Absorb Level-1 commitments
-    transcript.absorb_fp64(&proof.t1);
+        // 1. Absorb Level-1 commitments
+        transcript.absorb_fp64(&proof.t1);
 
-    // 2. Verify CCS Row-Sumcheck
-    let r1 = transcript.squeeze_ext2_vec(CCS_LOG_VARS);
-    let eta = transcript.squeeze_ext2();
-    let r_x = verify_row_sumcheck_v2(&proof.r1_row_sc, proof.r1_row_evals, &r1, &mut transcript)?;
+        // 2. Verify CCS Row-Sumcheck
+        let r1 = transcript.squeeze_ext2_vec(CCS_LOG_VARS);
+        let eta = transcript.squeeze_ext2();
+        let r_x = verify_row_sumcheck_v2(&proof.r1_row_sc, proof.r1_row_evals, &r1, &mut transcript)?;
 
-    // 3. Verify CCS Col-Sumcheck using factored SpendCcs eval
-    let (r_x_hi, r_x_lo) = r_x.split_at(5);
-    let mut eq_x_hi = [Fp64Ext2::ZERO; 32];
-    eq_table_into(r_x_hi, &mut eq_x_hi);
-    eq_table_into(r_x_lo, &mut scratch.eq_x_lo);
-    let mut eq_rx_reg2 = [Fp64Ext2::ZERO; SPEND_CCS_NUM_EXPLICIT];
-    fill_eq_rx_reg2(&eq_x_hi, &scratch.eq_x_lo, &mut eq_rx_reg2);
+        // 3. Verify CCS Col-Sumcheck using factored SpendCcs eval
+        let (r_x_hi, r_x_lo) = r_x.split_at(5);
+        let mut eq_x_hi = [Fp64Ext2::ZERO; 32];
+        eq_table_into(r_x_hi, &mut eq_x_hi);
+        eq_table_into(r_x_lo, &mut scratch.eq_x_lo);
+        let mut eq_rx_reg2 = [Fp64Ext2::ZERO; SPEND_CCS_NUM_EXPLICIT];
+        fill_eq_rx_reg2(&eq_x_hi, &scratch.eq_x_lo, &mut eq_rx_reg2);
 
-    let eta2 = eta * eta;
-    let const_eval = eval_spend_ccs_const_factored(
-        pub_inputs,
-        &proof.digests,
-        &eq_x_hi,
-        &scratch.eq_x_lo,
-        &eq_rx_reg2,
-        eta,
-        eta2,
-    );
-    let v1 = proof.r1_row_evals[0]
-        + eta * proof.r1_row_evals[1]
-        + eta2 * proof.r1_row_evals[2]
-        - const_eval;
-    let (r_col, col_final_claim) = verify_dot_sumcheck_v2(
-        &proof.r1_col_sc,
-        proof.r1_col_w_eval,
-        v1,
-        CCS_LOG_VARS,
-        &mut transcript,
-    )?;
+        let eta2 = eta * eta;
+        let const_eval = eval_spend_ccs_const_factored(
+            pub_inputs,
+            &proof.digests,
+            &eq_x_hi,
+            &scratch.eq_x_lo,
+            &eq_rx_reg2,
+            eta,
+            eta2,
+        );
+        let v1 = proof.r1_row_evals[0]
+            + eta * proof.r1_row_evals[1]
+            + eta2 * proof.r1_row_evals[2]
+            - const_eval;
+        let (r_col, col_final_claim) = verify_dot_sumcheck_v2(
+            &proof.r1_col_sc,
+            proof.r1_col_w_eval,
+            v1,
+            CCS_LOG_VARS,
+            &mut transcript,
+        )?;
 
-    let (r_col_hi5, r_col_lo12) = r_col.split_at(5);
-    let mut eq_col_hi5 = [Fp64Ext2::ZERO; 32];
-    eq_table_into(r_col_hi5, &mut eq_col_hi5);
-    eq_table_into(r_col_lo12, &mut scratch.eq_lo);
+        let (r_col_hi5, r_col_lo12) = r_col.split_at(5);
+        let mut eq_col_hi5 = [Fp64Ext2::ZERO; 32];
+        eq_table_into(r_col_hi5, &mut eq_col_hi5);
+        eq_table_into(r_col_lo12, &mut scratch.eq_lo);
 
-    // Fill active circuit prefix [0..END_CIRCUIT_VARS]
-    let end_vars = layout::END_CIRCUIT_VARS;
-    let full_blocks = end_vars / pq_spend_circuit::MACRO_BLOCK_BITS;
-    let rem_vars = end_vars % pq_spend_circuit::MACRO_BLOCK_BITS;
-    for a in 0..full_blocks {
-        let eh = eq_col_hi5[a];
-        let dst = &mut scratch.eq_rcol
-            [a * pq_spend_circuit::MACRO_BLOCK_BITS..(a + 1) * pq_spend_circuit::MACRO_BLOCK_BITS];
-        for (d, &el) in dst.iter_mut().zip(scratch.eq_lo.iter()) {
-            *d = eh * el;
-        }
-    }
-    if rem_vars > 0 {
-        let eh = eq_col_hi5[full_blocks];
-        let dst = &mut scratch.eq_rcol[full_blocks * pq_spend_circuit::MACRO_BLOCK_BITS..end_vars];
-        for (d, &el) in dst.iter_mut().zip(scratch.eq_lo[..rem_vars].iter()) {
-            *d = eh * el;
-        }
-    }
-
-    let q1_rcol = eval_spend_ccs_q1_rcol_factored(
-        circuit_params,
-        r_x_lo,
-        r_col_lo12,
-        &eq_x_hi,
-        &scratch.eq_x_lo,
-        &eq_col_hi5,
-        &scratch.eq_lo,
-        &eq_rx_reg2,
-        &scratch.eq_rcol,
-        eta,
-        eta2,
-        &scratch.a_merkle_l_t,
-        &scratch.a_merkle_r_t,
-    );
-    if col_final_claim != q1_rcol * proof.r1_col_w_eval {
-        return Err(FoldError::SumcheckFailed(4));
-    }
-
-    // Reconstruct P^{(1)}_3[0] from sum_{a=0}^3 eq(r1_hi, a) * P^{(1)}_a[0] == r1_col_w_eval
-    let (r1_hi, r1_lo) = r_col.split_at(2);
-    let mut eq1_hi = [Fp64Ext2::ZERO; K1_BLOCKS];
-    eq_table_into(r1_hi, &mut eq1_hi);
-
-    transcript.absorb_ext2_slice(&proof.p1_coeffs);
-    let mut p1_full = [[Fp64Ext2::ZERO; S64_DIM]; K1_BLOCKS];
-    let mut pos = 0usize;
-    let mut partial = Fp64Ext2::ZERO;
-    for a in 0..K1_BLOCKS {
-        for k in 0..S64_DIM {
-            if a == K1_BLOCKS - 1 && k == 0 {
-                continue;
+        // Fill active circuit prefix [0..END_CIRCUIT_VARS]
+        let end_vars = layout::END_CIRCUIT_VARS;
+        let full_blocks = end_vars / pq_spend_circuit::MACRO_BLOCK_BITS;
+        let rem_vars = end_vars % pq_spend_circuit::MACRO_BLOCK_BITS;
+        for a in 0..full_blocks {
+            let eh = eq_col_hi5[a];
+            let dst = &mut scratch.eq_rcol
+                [a * pq_spend_circuit::MACRO_BLOCK_BITS..(a + 1) * pq_spend_circuit::MACRO_BLOCK_BITS];
+            for (d, &el) in dst.iter_mut().zip(scratch.eq_lo.iter()) {
+                *d = eh * el;
             }
-            p1_full[a][k] = proof.p1_coeffs[pos];
-            pos += 1;
         }
-        if a < K1_BLOCKS - 1 {
-            partial += eq1_hi[a] * p1_full[a][0];
-        }
-    }
-    let last_inv = eq1_hi[K1_BLOCKS - 1].inv().ok_or(FoldError::EvalClaimFailed)?;
-    p1_full[K1_BLOCKS - 1][0] = (proof.r1_col_w_eval - partial) * last_inv;
-
-    // 4. Level-1 Fold
-    let rhos1 = transcript.squeeze_rho_s64(K1_BLOCKS);
-    let t_star1 = fold_commitments_s64(&rhos1, &proof.t1);
-    let p_star1 = fold_polys_s64(&rhos1, &p1_full);
-
-    // 5. Absorb Level-2 commitments
-    transcript.absorb_fp64(&proof.u2);
-
-    // 6. Verify Level-2 Dot-Sumcheck (15 rounds) with factored q2(r2_col)
-    let beta1_vec = transcript.squeeze_ext2_vec(8);
-    let beta1: [Fp64Ext2; 8] = beta1_vec.try_into().unwrap();
-    let delta1 = transcript.squeeze_ext2();
-    let beta_weights = expand_beta1_weights(&beta1);
-    let delta1_pows = power_basis_64(delta1);
-
-    let mut v2 = Fp64Ext2::ZERO;
-    for r in 0..RANK_V2 {
-        for j in 0..RING_DIM_256 {
-            v2 += beta_weights[r * RING_DIM_256 + j].mul_base(t_star1[r].coeffs[j]);
-        }
-    }
-    for k in 0..S64_DIM {
-        v2 += delta1_pows[k] * p_star1[k];
-    }
-
-    let (r2_col, r2_final_claim) = verify_dot_sumcheck_v2(
-        &proof.r2_sc,
-        proof.r2_w_eval,
-        v2,
-        L2_LOG_VARS,
-        &mut transcript,
-    )?;
-
-    let q2_r2col = eval_q2_at_r2col_factored(
-        &fold_params.a1,
-        &beta_weights,
-        &delta1_pows,
-        r1_lo,
-        &r2_col,
-    );
-    if r2_final_claim != q2_r2col * proof.r2_w_eval {
-        return Err(FoldError::SumcheckFailed(5));
-    }
-
-    // Reconstruct P^{(2)}_7[0]
-    let (r2_hi, r2_lo) = r2_col.split_at(3);
-    let mut eq2_hi = [Fp64Ext2::ZERO; K2_BLOCKS];
-    eq_table_into(r2_hi, &mut eq2_hi);
-
-    transcript.absorb_ext2_slice(&proof.p2_coeffs);
-    let mut p2_full = [[Fp64Ext2::ZERO; S64_DIM]; K2_BLOCKS];
-    let mut pos2 = 0usize;
-    let mut partial2 = Fp64Ext2::ZERO;
-    for b in 0..K2_BLOCKS {
-        for k in 0..S64_DIM {
-            if b == K2_BLOCKS - 1 && k == 0 {
-                continue;
+        if rem_vars > 0 {
+            let eh = eq_col_hi5[full_blocks];
+            let dst = &mut scratch.eq_rcol[full_blocks * pq_spend_circuit::MACRO_BLOCK_BITS..end_vars];
+            for (d, &el) in dst.iter_mut().zip(scratch.eq_lo[..rem_vars].iter()) {
+                *d = eh * el;
             }
-            p2_full[b][k] = proof.p2_coeffs[pos2];
-            pos2 += 1;
         }
-        if b < K2_BLOCKS - 1 {
-            partial2 += eq2_hi[b] * p2_full[b][0];
+
+        let q1_rcol = eval_spend_ccs_q1_rcol_factored(
+            circuit_params,
+            r_x_lo,
+            r_col_lo12,
+            &eq_x_hi,
+            &scratch.eq_x_lo,
+            &eq_col_hi5,
+            &scratch.eq_lo,
+            &eq_rx_reg2,
+            &scratch.eq_rcol,
+            eta,
+            eta2,
+            &scratch.a_merkle_l_t,
+            &scratch.a_merkle_r_t,
+            &scratch.merkle_avx,
+        );
+        if col_final_claim != q1_rcol * proof.r1_col_w_eval {
+            return Err(FoldError::SumcheckFailed(4));
         }
-    }
-    let last2_inv = eq2_hi[K2_BLOCKS - 1].inv().ok_or(FoldError::EvalClaimFailed)?;
-    p2_full[K2_BLOCKS - 1][0] = (proof.r2_w_eval - partial2) * last2_inv;
 
-    // 7. Level-2 Fold -> u_i, g_final, v_final
-    let rhos2 = transcript.squeeze_rho_s64(K2_BLOCKS);
-    let delta2 = transcript.squeeze_ext2();
+        // Reconstruct P^{(1)}_3[0] from sum_{a=0}^3 eq(r1_hi, a) * P^{(1)}_a[0] == r1_col_w_eval
+        let (r1_hi, r1_lo) = r_col.split_at(2);
+        let mut eq1_hi = [Fp64Ext2::ZERO; K1_BLOCKS];
+        eq_table_into(r1_hi, &mut eq1_hi);
 
-    let u_i = fold_commitments_s64(&rhos2, &proof.u2);
-    let p_star2 = fold_polys_s64(&rhos2, &p2_full);
+        transcript.absorb_ext2_slice(&proof.p1_coeffs);
+        let mut p1_full = [[Fp64Ext2::ZERO; S64_DIM]; K1_BLOCKS];
+        let mut pos = 0usize;
+        let mut partial = Fp64Ext2::ZERO;
+        for a in 0..K1_BLOCKS {
+            for k in 0..S64_DIM {
+                if a == K1_BLOCKS - 1 && k == 0 {
+                    continue;
+                }
+                p1_full[a][k] = proof.p1_coeffs[pos];
+                pos += 1;
+            }
+            if a < K1_BLOCKS - 1 {
+                partial += eq1_hi[a] * p1_full[a][0];
+            }
+        }
+        let last_inv = eq1_hi[K1_BLOCKS - 1].inv().ok_or(FoldError::EvalClaimFailed)?;
+        p1_full[K1_BLOCKS - 1][0] = (proof.r1_col_w_eval - partial) * last_inv;
 
-    let eq2_lo = eq_table(r2_lo);
-    let delta2_pows = power_basis_64(delta2);
-    let g_final = transpose_inner_prod_s64(&eq2_lo, M_S_RINGS, &delta2_pows);
-    let mut v_final = Fp64Ext2::ZERO;
-    for k in 0..S64_DIM {
-        v_final += delta2_pows[k] * p_star2[k];
-    }
+        // 4. Level-1 Fold
+        let rhos1 = transcript.squeeze_rho_s64(K1_BLOCKS);
+        let t_star1 = fold_commitments_s64(&rhos1, &proof.t1);
+        let p_star1 = fold_polys_s64(&rhos1, &p1_full);
 
-    Ok(FoldVerifierOutputV2 {
-        u_i,
-        g_final,
-        v_final,
-        transcript,
+        // 5. Absorb Level-2 commitments
+        transcript.absorb_fp64(&proof.u2);
+
+        // 6. Verify Level-2 Dot-Sumcheck (15 rounds) with factored q2(r2_col)
+        let beta1_vec = transcript.squeeze_ext2_vec(8);
+        let beta1: [Fp64Ext2; 8] = beta1_vec.try_into().unwrap();
+        let delta1 = transcript.squeeze_ext2();
+        let beta_weights = expand_beta1_weights(&beta1);
+        let delta1_pows = power_basis_64(delta1);
+
+        let mut v2 = Fp64Ext2::ZERO;
+        for r in 0..RANK_V2 {
+            for j in 0..RING_DIM_256 {
+                v2 += beta_weights[r * RING_DIM_256 + j].mul_base(t_star1[r].coeffs[j]);
+            }
+        }
+        for k in 0..S64_DIM {
+            v2 += delta1_pows[k] * p_star1[k];
+        }
+
+        let (r2_col, r2_final_claim) = verify_dot_sumcheck_v2(
+            &proof.r2_sc,
+            proof.r2_w_eval,
+            v2,
+            L2_LOG_VARS,
+            &mut transcript,
+        )?;
+
+        let q2_r2col = eval_q2_at_r2col_factored(
+            &fold_params.a1,
+            &beta_weights,
+            &delta1_pows,
+            r1_lo,
+            &r2_col,
+        );
+        if r2_final_claim != q2_r2col * proof.r2_w_eval {
+            return Err(FoldError::SumcheckFailed(5));
+        }
+
+        // Reconstruct P^{(2)}_7[0]
+        let (r2_hi, r2_lo) = r2_col.split_at(3);
+        let mut eq2_hi = [Fp64Ext2::ZERO; K2_BLOCKS];
+        eq_table_into(r2_hi, &mut eq2_hi);
+
+        transcript.absorb_ext2_slice(&proof.p2_coeffs);
+        let mut p2_full = [[Fp64Ext2::ZERO; S64_DIM]; K2_BLOCKS];
+        let mut pos2 = 0usize;
+        let mut partial2 = Fp64Ext2::ZERO;
+        for b in 0..K2_BLOCKS {
+            for k in 0..S64_DIM {
+                if b == K2_BLOCKS - 1 && k == 0 {
+                    continue;
+                }
+                p2_full[b][k] = proof.p2_coeffs[pos2];
+                pos2 += 1;
+            }
+            if b < K2_BLOCKS - 1 {
+                partial2 += eq2_hi[b] * p2_full[b][0];
+            }
+        }
+        let last2_inv = eq2_hi[K2_BLOCKS - 1].inv().ok_or(FoldError::EvalClaimFailed)?;
+        p2_full[K2_BLOCKS - 1][0] = (proof.r2_w_eval - partial2) * last2_inv;
+
+        // 7. Level-2 Fold -> u_i, g_final, v_final
+        let rhos2 = transcript.squeeze_rho_s64(K2_BLOCKS);
+        let delta2 = transcript.squeeze_ext2();
+
+        let u_i = fold_commitments_s64(&rhos2, &proof.u2);
+        let p_star2 = fold_polys_s64(&rhos2, &p2_full);
+
+        let mut eq2_ring = [Fp64Ext2::ZERO; M_S_RINGS];
+        let mut eq2_tg = [Fp64Ext2::ZERO; S64_DIM];
+        let mut eq2_u = [Fp64Ext2::ZERO; S64_STEP];
+        eq_table_into(&r2_lo[0..4], &mut eq2_ring);
+        eq_table_into(&r2_lo[4..10], &mut eq2_tg);
+        eq_table_into(&r2_lo[10..12], &mut eq2_u);
+
+        let delta2_pows = power_basis_64(delta2);
+        let mut q_tg = [Fp64Ext2::ZERO; S64_DIM];
+        for t_w in 0..S64_DIM {
+            let mut pos_acc = Ext2DotAcc::new();
+            let mut neg_acc = Ext2DotAcc::new();
+            for t_g in 0..=t_w {
+                pos_acc.add_mul(delta2_pows[t_w - t_g], eq2_tg[t_g]);
+            }
+            for t_g in (t_w + 1)..S64_DIM {
+                neg_acc.add_mul(delta2_pows[S64_DIM + t_w - t_g], eq2_tg[t_g]);
+            }
+            q_tg[t_w] = pos_acc.finish() - neg_acc.finish();
+        }
+        let mut g_base = [Fp64Ext2::ZERO; RING_DIM_256];
+        for t_w in 0..S64_DIM {
+            let qt = q_tg[t_w];
+            for u in 0..S64_STEP {
+                g_base[u + S64_STEP * t_w] = eq2_u[u] * qt;
+            }
+        }
+        let mut g_final = vec![Fp64Ext2::ZERO; M_S_RINGS * RING_DIM_256];
+        for ring in 0..M_S_RINGS {
+            let er = eq2_ring[ring];
+            let dst = &mut g_final[ring * RING_DIM_256..(ring + 1) * RING_DIM_256];
+            for j in 0..RING_DIM_256 {
+                dst[j] = er * g_base[j];
+            }
+        }
+        let mut v_final = Fp64Ext2::ZERO;
+        for k in 0..S64_DIM {
+            v_final += delta2_pows[k] * p_star2[k];
+        }
+
+        Ok(FoldVerifierOutputV2 {
+            u_i,
+            g_final,
+            v_final,
+            transcript,
+        })
     })
 }
 

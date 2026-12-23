@@ -276,15 +276,28 @@ pub fn pointwise_mont_mul(
 /// from canonical residues $(r_0, r_1, r_2) \in [0, q_0) \times [0, q_1) \times [0, q_2)$.
 #[inline(always)]
 pub fn garner_crt_signed_256(r0: u32, r1: u32, r2: u32) -> i128 {
-    let v0 = r0 as u64;
-    let v0_mod_q1 = v0 % (Q1_256 as u64);
-    let t1 = sub_mod_u64(r1 as u64, v0_mod_q1, Q1_256 as u64);
-    let v1 = (t1 * (Q0_INV_Q1_256 as u64)) % (Q1_256 as u64);
+    // q_1 = 2^31 - 5631, q_2 = 2^31 - 9727
+    const D1: u64 = (1u64 << 31) - (Q1_256 as u64); // 5631
+    const D2: u64 = (1u64 << 31) - (Q2_256 as u64); // 9727
 
-    let v01 = v0 + v1 * (Q0_256 as u64);
-    let u = v01 % (Q2_256 as u64);
+    #[inline(always)]
+    const fn mod_q62(x: u64, q: u64, d: u64) -> u64 {
+        let t1 = (x & 0x7FFF_FFFF) + d * (x >> 31);
+        let t2 = (t1 & 0x7FFF_FFFF) + d * (t1 >> 31);
+        let t3 = (t2 & 0x7FFF_FFFF) + d * (t2 >> 31);
+        if t3 >= q { t3 - q } else { t3 }
+    }
+
+    let v0 = r0 as u64;
+    // Q0 - Q1 = 5120 < Q1, so v0 % Q1 needs at most one subtraction.
+    let v0_mod_q1 = if v0 >= Q1_256 as u64 { v0 - Q1_256 as u64 } else { v0 };
+    let t1 = sub_mod_u64(r1 as u64, v0_mod_q1, Q1_256 as u64);
+    let v1 = mod_q62(t1 * (Q0_INV_Q1_256 as u64), Q1_256 as u64, D1);
+
+    let v01 = v0 + v1 * (Q0_256 as u64); // < Q0 * Q1 < 2^62
+    let u = mod_q62(v01, Q2_256 as u64, D2);
     let t2 = sub_mod_u64(r2 as u64, u, Q2_256 as u64);
-    let v2 = (t2 * (Q01_INV_Q2_256 as u64)) % (Q2_256 as u64);
+    let v2 = mod_q62(t2 * (Q01_INV_Q2_256 as u64), Q2_256 as u64, D2);
 
     let x_u128 = (v01 as u128) + (v2 as u128) * Q0_Q1_U128_256;
     let over = ((Q_HALF_256.wrapping_sub(x_u128)) >> 127) as u128;

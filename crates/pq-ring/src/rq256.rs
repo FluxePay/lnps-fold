@@ -422,7 +422,7 @@ impl Rq256 {
     }
 
     /// Fast short-by-arbitrary multiplication when `short_i64` has centered `|short_i64[j]| <= 2^{20}`
-    /// (e.g., Pretzel responses `z_i` or folded witness `s_i`).
+    /// (e.g., transport ZK responses `z_i` or folded witness `s_i`).
     pub fn mul_by_short_i64(&self, short_i64: &[i64; N256]) -> Self {
         let mut ca = [0i64; N256];
         let mut i = 0;

@@ -19,6 +19,7 @@ extern crate alloc;
 pub mod quantize;
 pub mod transport;
 pub mod v2;
+pub mod v3;
 
 use alloc::vec;
 use alloc::vec::Vec;

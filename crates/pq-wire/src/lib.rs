@@ -11,6 +11,7 @@ extern crate alloc;
 pub mod poseidon2;
 pub mod shake256;
 pub mod v2;
+pub mod v3;
 
 use alloc::vec::Vec;
 use pq_ring::{Fp64, Fp64Ext2, MODULUS};

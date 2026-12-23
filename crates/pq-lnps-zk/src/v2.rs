@@ -2,7 +2,7 @@
 //!
 //! Combines:
 //! - **C1 (`pq-fold::v2`)**: Pure-$R_{p,256}^2$ 2-level fold (`K1=4 -> 128`, `K2=8 -> 16`, `r=2`, `Poseidon2-Q64`)
-//! - **C2 (`transport.rs`)**: Constant-time Pretzel iterative transport (`sigma_0=2.6, sigma_s=sigma_e=40_000`)
+//! - **C2 (`transport.rs`)**: Constant-time iterative coset transport (`sigma_0=2.6, sigma_s=sigma_e=40_000`)
 //!   over $R_{p,256}^{1 + 16 + 2}$ with precomputed Gram autocorrelation & coupled `<tilde_g, z_s> - P_s z_0 = P_y`
 //! - **C3 (`quantize.rs` + `pq-wire::v2`)**: Dedicated fresh MLWE error $e_i$, `D_TRUNC = 8` (`u_i = 2^8 u_{1,i} + u_{0,i}`),
 //!   quantized commitment labels $U_i = \lfloor w_i / 2^{19} \rfloor \in [0, 2^{45})$, branchless `UseHint`,
@@ -418,7 +418,7 @@ pub fn prove_client_proof_v2(
     base_transcript.absorb_fp64(&u1_fp);
     base_transcript.absorb_ext2_slice(&p_s_rest);
 
-    // 5. Prepare Pretzel iterative transport context
+    // 5. Prepare iterative transport context
     let t_params = TransportParams::new_tenths(
         M_S_RINGS,
         N_ZK_RINGS_V2,
@@ -438,7 +438,7 @@ pub fn prove_client_proof_v2(
     let lead_sampler = EvenLeadingSampler::new_tenths(SIGMA_0_TENTHS_V2);
     let gauss_se = DiscreteGaussianSampler::with_sigma(SIGMA_S_V2 as i64, CDT_STEP_LOG2_V2);
     let quant = QuantizerParams::new(QUANT_LABEL_BITS_V2);
-    let mut rng = SamplerRng::from_seed(b"FLUXE-PRETZEL-PROVE-RNG-V2", rng_seed_32b);
+    let mut rng = SamplerRng::from_seed(b"FLUXE-TRANSPORT-PROVE-RNG-V2", rng_seed_32b);
 
     let mut y_0 = [0i64; RING_DIM_256];
     let mut y_s = vec![0i64; M_S_SCALARS];
@@ -497,7 +497,7 @@ pub fn prove_client_proof_v2(
             c_bool[j] = c_i[j] != 0;
         }
 
-        // Run constant-time Pretzel iterative transport
+        // Run constant-time iterative transport
         let Some((z_0, z_s, _z_e, _dz0)) =
             prep_wit.transport_attempt(&y_0, &y_s, &y_e, &c_bool, &mut rng)
         else {
@@ -1072,7 +1072,7 @@ mod tests {
             kl_sym += 0.5 * (p0_b * (p0_b / p1_b).ln() + p1_b * (p1_b / p0_b).ln());
         }
         std::println!(
-            "V2 Pretzel 10k ZK test (sigma_0=2.6, sigma_s=40k, ell=16): avg_retries(w0)={avg_m0:.4}, avg_retries(w1)={avg_m1:.4}, chi2={chi2:.4} (df=19), sym_KL={kl_sym:.6}"
+            "V2 Coset Transport 10k ZK test (sigma_0=2.6, sigma_s=40k, ell=16): avg_retries(w0)={avg_m0:.4}, avg_retries(w1)={avg_m1:.4}, chi2={chi2:.4} (df=19), sym_KL={kl_sym:.6}"
         );
         assert!(chi2 < 45.0, "chi2 {chi2:.3} too large");
         assert!(kl_sym < 0.003, "sym_KL {kl_sym:.6} too large");

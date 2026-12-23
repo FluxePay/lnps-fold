@@ -1,6 +1,6 @@
-//! Constant-time Pretzel Iterative Coset Transport Sampler over $R_{p,256}$ (`no_std` + `alloc`).
+//! Constant-time Iterative Coset Transport Sampler over $R_{p,256}$ (`no_std` + `alloc`).
 //!
-//! Implements Gärtner / Pretzel iterative per-bit transport (`z <- z +/- X^{j_k} s'`)
+//! Implements Gärtner iterative per-bit coset transport (`z <- z +/- X^{j_k} s'`)
 //! over flat witness vectors $s' = [1 \mid s_i \mid e_i] \in R_{p,256}^{1 + \ell + m}$:
 //! - Precomputes the exact 256-entry autocorrelation Gram table $G[d] = \langle s', X^d s' \rangle_\Sigma$
 //!   once per witness $s'$, so each of the $w$ transport steps updates inner products in $O(w)$ integer adds
@@ -26,7 +26,7 @@ const Q60_ONE: u128 = 1u128 << Q60_SHIFT;
 /// 80 terms guarantees `< 1` ULP truncation error for all $\sigma_0 \le 8$.
 pub const CT_TRANSPORT_TERMS: usize = 80;
 
-/// Public parameters for one Pretzel iterative transport instance over $R_{p,256}^{1 + \ell + m}$.
+/// Public parameters for one iterative transport instance over $R_{p,256}^{1 + \ell + m}$.
 #[derive(Copy, Clone, Debug)]
 pub struct TransportParams {
     pub ell: usize,
@@ -234,7 +234,7 @@ pub fn t_series_ct(u_q60: u128, b_q60: u128, step_q60: u128) -> u128 {
     sum
 }
 
-/// Constant-time Pretzel branch probabilities `(f_q60, g_q60)` for signed inner product `a_q60`
+/// Constant-time transport branch probabilities `(f_q60, g_q60)` for signed inner product `a_q60`
 /// and shift squared norm `b_q60`.
 #[inline]
 pub fn branch_probs_ct(
@@ -332,7 +332,7 @@ impl EvenLeadingSampler {
     }
 }
 
-/// Precomputed witness autocorrelation state for fast Pretzel iterative transport.
+/// Precomputed witness autocorrelation state for fast iterative transport.
 ///
 /// Stores `gram_q60[d] = <s', X^d s'>_Sigma * 2^60` for $d \in [0, 256)$ and `step_q60 = exp(-b)`.
 pub struct PreparedWitness {
@@ -434,7 +434,7 @@ impl PreparedWitness {
         })
     }
 
-    /// Run one full constant-time Pretzel transport pass for proposal `y = (y_0, y_s, y_e)`
+    /// Run one full constant-time transport pass for proposal `y = (y_0, y_s, y_e)`
     /// and challenge bitmask `c_bits: &[bool; 256]` (with Hamming weight `<= params.w_max`).
     ///
     /// Returns `Some((z_0, z_s, z_e, delta_z0))` if all transport steps and dummy tests accept,
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn pretzel_transport_statistical_zk_10000_samples_two_witnesses() {
+    fn coset_transport_statistical_zk_10000_samples_two_witnesses() {
         // Test exact statistical ZK indistinguishability across 10,000 samples for TWO completely
         // distinct witnesses: w0 (large structured witness ||s||_inf = 1500) vs w1 (zero witness)!
         // Uses sigma_s = 200_000, sigma_0 = 8, sigma_e = 200_000, ell = 8 (2048 scalars), m = 2 (512 scalars).
@@ -703,13 +703,13 @@ mod tests {
             let h0: Vec<_> = (0..CHUNKS)
                 .map(|c| {
                     let sb = 0x11u8.wrapping_add(c as u8);
-                    sc.spawn(move || rc(p0, b"PRETZEL-ZK-TEST-W0", sb))
+                    sc.spawn(move || rc(p0, b"COSET-ZK-TEST-W0", sb))
                 })
                 .collect();
             let h1: Vec<_> = (0..CHUNKS)
                 .map(|c| {
                     let sb = 0x22u8.wrapping_add(c as u8);
-                    sc.spawn(move || rc(p1, b"PRETZEL-ZK-TEST-W1", sb))
+                    sc.spawn(move || rc(p1, b"COSET-ZK-TEST-W1", sb))
                 })
                 .collect();
             for h in h0 {
@@ -744,7 +744,7 @@ mod tests {
         }
 
         std::println!(
-            "Pretzel Transport 10k ZK test (sigma_s=200k, 8x256): avg_retries(w0)={avg_m0:.4}, avg_retries(w1)={avg_m1:.4}, chi2={chi2:.4} (df=19), sym_KL={kl_sym:.6}"
+            "Coset Transport 10k ZK test (sigma_s=200k, 8x256): avg_retries(w0)={avg_m0:.4}, avg_retries(w1)={avg_m1:.4}, chi2={chi2:.4} (df=19), sym_KL={kl_sym:.6}"
         );
         assert!(avg_m0 < 1.30 && avg_m1 < 1.30, "avg retries too high: {avg_m0}, {avg_m1}");
         assert!(chi2 < 45.0, "two-sample Chi-squared {chi2:.3} too large");

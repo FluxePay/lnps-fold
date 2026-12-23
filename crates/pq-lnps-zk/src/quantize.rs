@@ -1,4 +1,4 @@
-//! Pretzel-style quantized commitment labels, `u_i = 2^d u_{1,i} + u_{0,i}` truncation,
+//! Quantized commitment labels, `u_i = 2^d u_{1,i} + u_{0,i}` truncation,
 //! branchless `UseHint`, and compact local-hint coding over $\mathbb{F}_p$ ($p = 2^{64} - 59$).
 //!
 //! All primitives are `no_std` + `alloc` and branchless in the secret-dependent path.

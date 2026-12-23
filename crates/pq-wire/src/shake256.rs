@@ -1,7 +1,7 @@
 //! Self-contained, `no_std` FIPS-202 `Keccak-f[1600]` and `SHAKE256` implementation.
 //!
 //! Zero external dependencies; compact WASM code size (`< 1.5 KiB` compressed);
-//! bit-exact match with NIST FIPS-202 and Stage-A `dovetail-keccak-gkr` (rate = 136 B,
+//! bit-exact match with NIST FIPS-202 and Stage-A Keccak GKR (rate = 136 B,
 //! domain pad `0x1F`, closing bit `0x80`).
 
 pub const KECCAK_STATE_LANES: usize = 25;
