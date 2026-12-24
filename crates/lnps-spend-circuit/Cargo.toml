@@ -1,0 +1,23 @@
+[package]
+name = "lnps-spend-circuit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "2-in-2-out shielded spend circuit in SuperNeo pay-per-bit small-digit CCS format"
+
+[features]
+default = ["std"]
+std = ["lnps-ring/std", "lnps-wire/std", "serde/std"]
+pure-hash = ["blake3/pure", "lnps-wire/pure-hash"]
+
+[dependencies]
+blake3 = { workspace = true }
+lnps-ring = { path = "../lnps-ring", default-features = false }
+lnps-wire = { path = "../lnps-wire", default-features = false }
+serde = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }

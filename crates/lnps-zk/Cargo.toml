@@ -1,0 +1,32 @@
+[package]
+name = "lnps-zk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Constant-time bimodal/unimodal LNPS discrete Gaussian ZK proof and verification"
+
+[features]
+default = ["std"]
+std = ["lnps-ring/std", "lnps-wire/std", "lnps-spend-circuit/std", "lnps-fold/std", "serde/std"]
+pure-hash = [
+    "blake3/pure",
+    "lnps-wire/pure-hash",
+    "lnps-spend-circuit/pure-hash",
+    "lnps-fold/pure-hash",
+]
+
+[dependencies]
+blake3 = { workspace = true }
+lnps-ring = { path = "../lnps-ring", default-features = false }
+lnps-wire = { path = "../lnps-wire", default-features = false }
+lnps-spend-circuit = { path = "../lnps-spend-circuit", default-features = false }
+lnps-fold = { path = "../lnps-fold", default-features = false }
+serde = { workspace = true }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+
+[dev-dependencies]
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }

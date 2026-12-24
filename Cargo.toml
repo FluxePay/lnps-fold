@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/pq-ring",
-    "crates/pq-wire",
-    "crates/pq-spend-circuit",
-    "crates/pq-fold",
-    "crates/pq-lnps-zk",
-    "crates/pq-wasm-sdk",
+    "crates/lnps-ring",
+    "crates/lnps-wire",
+    "crates/lnps-spend-circuit",
+    "crates/lnps-fold",
+    "crates/lnps-zk",
+    "crates/lnps-wasm-sdk",
 ]
 
 [workspace.package]

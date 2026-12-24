@@ -1,0 +1,20 @@
+[package]
+name = "lnps-wire"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical no_std wire types, Poseidon2-Q64 (t=24) 2-level bulk pre-hash, Fold255, and DUMMY_NOOP_PUB for LNPS folding and batch aggregation"
+
+[features]
+default = ["std"]
+std = ["lnps-ring/std", "serde/std"]
+pure-hash = ["blake3/pure"]
+
+[dependencies]
+blake3 = { workspace = true }
+lnps-ring = { path = "../lnps-ring", default-features = false }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
