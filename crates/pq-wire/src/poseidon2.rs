@@ -8,6 +8,7 @@
 //! - Internal $M_I$: $x_j \mapsto d_j x_j + \sum_{k=0}^{23} x_k$
 //! - Round constants (`214` canonical `Fp64`) and internal diagonal (`24` canonical `Fp64`) derived via `SHAKE256`.
 
+use alloc::vec::Vec;
 use pq_ring::{Fp64, Fp64Ext2};
 
 use crate::shake256::Shake256;
@@ -22,6 +23,47 @@ pub const POSEIDON2_NUM_RC: usize = 2 * POSEIDON2_RF_HALF * POSEIDON2_T + POSEID
 
 pub const DOMAIN_POSEIDON2_DIAG: &[u8] = b"FLUXE-PQ-P2-V3-T24-DIAG";
 pub const DOMAIN_POSEIDON2_RC: &[u8] = b"FLUXE-PQ-P2-V3-T24-RC";
+
+// Canonical 2-level parallel Poseidon2-Q64 bulk pre-hash domain tags & exact schedule counts
+// (shared bit-for-bit with Stage-A FoldSpongeSchedule).
+pub const DOMAIN_TAG_T1: u64 = 1;
+pub const DOMAIN_TAG_P1: u64 = 2;
+pub const DOMAIN_TAG_U2: u64 = 3;
+pub const DOMAIN_TAG_P2: u64 = 4;
+pub const DOMAIN_TAG_TAIL: u64 = 5;
+
+pub const PREHASH_T1_SCALARS: usize = 2_048; // K1 (4) * 512
+pub const PREHASH_T1_L0: usize = PREHASH_T1_SCALARS.div_ceil(POSEIDON2_RATE); // 103
+pub const PREHASH_T1_L1: usize = (PREHASH_T1_L0 * POSEIDON2_CAP).div_ceil(POSEIDON2_RATE); // 21
+pub const PREHASH_T1_L1_SCALARS: usize = PREHASH_T1_L1 * POSEIDON2_CAP; // 84
+
+pub const PREHASH_P1_SCALARS: usize = 510; // (K1 * 64 - 1) * 2 = 255 * 2
+pub const PREHASH_P1_L0: usize = PREHASH_P1_SCALARS.div_ceil(POSEIDON2_RATE); // 26
+pub const PREHASH_P1_L1: usize = (PREHASH_P1_L0 * POSEIDON2_CAP).div_ceil(POSEIDON2_RATE); // 6
+pub const PREHASH_P1_L1_SCALARS: usize = PREHASH_P1_L1 * POSEIDON2_CAP; // 24
+
+pub const PREHASH_U2_SCALARS: usize = 4_096; // K2 (8) * 512
+pub const PREHASH_U2_L0: usize = PREHASH_U2_SCALARS.div_ceil(POSEIDON2_RATE); // 205
+pub const PREHASH_U2_L1: usize = (PREHASH_U2_L0 * POSEIDON2_CAP).div_ceil(POSEIDON2_RATE); // 41
+pub const PREHASH_U2_L1_SCALARS: usize = PREHASH_U2_L1 * POSEIDON2_CAP; // 164
+
+pub const PREHASH_P2_SCALARS: usize = 1_022; // (K2 * 64 - 1) * 2 = 511 * 2
+pub const PREHASH_P2_L0: usize = PREHASH_P2_SCALARS.div_ceil(POSEIDON2_RATE); // 52
+pub const PREHASH_P2_L1: usize = (PREHASH_P2_L0 * POSEIDON2_CAP).div_ceil(POSEIDON2_RATE); // 11
+pub const PREHASH_P2_L1_SCALARS: usize = PREHASH_P2_L1 * POSEIDON2_CAP; // 44
+
+pub const PREHASH_TAIL_SCALARS: usize = 2_046; // u1_fp(512) + p_s_rest(510) + p_y(512) + u_quant_i(512)
+pub const PREHASH_TAIL_L0: usize = PREHASH_TAIL_SCALARS.div_ceil(POSEIDON2_RATE); // 103
+pub const PREHASH_TAIL_L1: usize = (PREHASH_TAIL_L0 * POSEIDON2_CAP).div_ceil(POSEIDON2_RATE); // 21
+pub const PREHASH_TAIL_L1_SCALARS: usize = PREHASH_TAIL_L1 * POSEIDON2_CAP; // 84
+
+pub const PREHASH_TOTAL_L0: usize =
+    PREHASH_T1_L0 + PREHASH_P1_L0 + PREHASH_U2_L0 + PREHASH_P2_L0 + PREHASH_TAIL_L0; // 489 <= 512
+pub const PREHASH_TOTAL_L1: usize =
+    PREHASH_T1_L1 + PREHASH_P1_L1 + PREHASH_U2_L1 + PREHASH_P2_L1 + PREHASH_TAIL_L1; // 100 <= 128
+
+/// Exact sequential `FoldTranscript` permutation count through squeezing `seed_c_limbs[0..4]`.
+pub const FOLD_TRANSCRIPT_SEQUENTIAL_PERMS: usize = 80; // <= 128 (2^7)
 
 /// Precomputed `Poseidon2-Q64` round constants and internal diagonal matrix (`t = 24`).
 #[derive(Clone, Debug)]
@@ -174,6 +216,76 @@ pub fn poseidon2_permute(state: &mut [Fp64; POSEIDON2_T], params: &Poseidon2Para
     }
 }
 
+/// Deterministic 2-Level Parallel `Poseidon2-Q64` Bulk Pre-Hash (`t = 24, rate = 20, cap = 4`),
+/// returning `(l0_digests, l1_digests)`:
+/// - **Level 0 (Leaves)**: Partition `data` into `L0 = ceil(data.len() / 20)` chunks of `<= 20`
+///   `Fp64` elements (zero-padding the final chunk). For `idx in 0..L0`, construct
+///   `s[0..20] = chunk`, `s[20] = domain_tag`, `s[21] = 0`, `s[22] = idx`, `s[23] = data.len()`,
+///   permute, and emit `s[0..4]`.
+/// - **Level 1 (Internal)**: Partition `l0_digests` (`4 * L0` scalars) into
+///   `L1 = ceil((4 * L0) / 20)` chunks of `<= 20` `Fp64` elements (zero-padding the final chunk).
+///   For `idx in 0..L1`, construct `s[0..20] = chunk`, `s[20] = domain_tag`, `s[21] = 1`,
+///   `s[22] = idx`, `s[23] = 4 * L0`, permute, and emit `s[0..4]`.
+pub fn poseidon2_tree_prehash_levels(
+    domain_tag: u64,
+    data: &[Fp64],
+    params: &Poseidon2Params,
+) -> (Vec<Fp64>, Vec<Fp64>) {
+    if data.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let l0_count = data.len().div_ceil(POSEIDON2_RATE);
+    let mut l0_digests = Vec::with_capacity(l0_count * POSEIDON2_CAP);
+    let dom_fp = Fp64::from_u64(domain_tag);
+    let data_len_fp = Fp64::from_canonical_u64(data.len() as u64);
+
+    for (idx, chunk) in data.chunks(POSEIDON2_RATE).enumerate() {
+        let mut s = [Fp64::ZERO; POSEIDON2_T];
+        s[..chunk.len()].copy_from_slice(chunk);
+        s[20] = dom_fp;
+        s[21] = Fp64::ZERO;
+        s[22] = Fp64::from_canonical_u64(idx as u64);
+        s[23] = data_len_fp;
+        poseidon2_permute(&mut s, params);
+        l0_digests.extend_from_slice(&s[..POSEIDON2_CAP]);
+    }
+
+    let l0_len = l0_digests.len();
+    let l1_count = l0_len.div_ceil(POSEIDON2_RATE);
+    let mut l1_digests = Vec::with_capacity(l1_count * POSEIDON2_CAP);
+    let l0_len_fp = Fp64::from_canonical_u64(l0_len as u64);
+
+    for (idx, chunk) in l0_digests.chunks(POSEIDON2_RATE).enumerate() {
+        let mut s = [Fp64::ZERO; POSEIDON2_T];
+        s[..chunk.len()].copy_from_slice(chunk);
+        s[20] = dom_fp;
+        s[21] = Fp64::ONE;
+        s[22] = Fp64::from_canonical_u64(idx as u64);
+        s[23] = l0_len_fp;
+        poseidon2_permute(&mut s, params);
+        l1_digests.extend_from_slice(&s[..POSEIDON2_CAP]);
+    }
+
+    (l0_digests, l1_digests)
+}
+
+/// Deterministic 2-Level Parallel `Poseidon2-Q64` Bulk Pre-Hash using precomputed `params`,
+/// returning the `4 * L1` Level-1 internal digest scalars.
+pub fn poseidon2_tree_prehash_with_params(
+    domain_tag: u64,
+    data: &[Fp64],
+    params: &Poseidon2Params,
+) -> Vec<Fp64> {
+    poseidon2_tree_prehash_levels(domain_tag, data, params).1
+}
+
+/// Deterministic 2-Level Parallel `Poseidon2-Q64` Bulk Pre-Hash returning the `4 * L1`
+/// Level-1 internal digest scalars (`L0 = ceil(data.len()/20)`, `L1 = ceil(4*L0/20)`).
+pub fn poseidon2_tree_prehash(domain_tag: u64, data: &[Fp64]) -> Vec<Fp64> {
+    let params = Poseidon2Params::new();
+    poseidon2_tree_prehash_with_params(domain_tag, data, &params)
+}
+
 /// Deterministic duplex sponge over `Poseidon2-Q64` (`t = 24, rate = 20, capacity = 4`).
 ///
 /// Duplex rule (1-to-1 aligned with Stage-A `Poseidon2-GKR`):
@@ -214,6 +326,11 @@ impl Poseidon2Sponge {
 
     pub fn new(domain: &[u8]) -> Self {
         Self::new_with_params(Poseidon2Params::new(), domain)
+    }
+
+    #[inline]
+    pub fn params(&self) -> &Poseidon2Params {
+        &self.params
     }
 
     #[inline]
@@ -293,7 +410,7 @@ impl Poseidon2Sponge {
         out
     }
 
-    /// Squeeze 4 `Fp64` elements (`32 B` digest, e.g. `h_fold_i`).
+    /// Squeeze 4 `Fp64` elements (`32 B` canonical challenge seed `seed_c_limbs`).
     pub fn squeeze_digest_4(&mut self) -> [Fp64; 4] {
         [
             self.squeeze_fp64(),
@@ -369,5 +486,80 @@ mod tests {
         assert_eq!(sp1.perm_count, 2); // 45 / 20 = 2 full rate blocks absorbed
         assert_eq!(sp1.squeeze_digest_4(), sp2.squeeze_digest_4());
         assert_eq!(sp1.perm_count, 3); // transition absorb->squeeze flushed partial 5 elements
+    }
+
+    #[test]
+    fn poseidon2_tree_prehash_schedule_counts_and_binding() {
+        assert_eq!(PREHASH_T1_L0, 103);
+        assert_eq!(PREHASH_T1_L1, 21);
+        assert_eq!(PREHASH_T1_L1_SCALARS, 84);
+        assert_eq!(PREHASH_P1_L0, 26);
+        assert_eq!(PREHASH_P1_L1, 6);
+        assert_eq!(PREHASH_P1_L1_SCALARS, 24);
+        assert_eq!(PREHASH_U2_L0, 205);
+        assert_eq!(PREHASH_U2_L1, 41);
+        assert_eq!(PREHASH_U2_L1_SCALARS, 164);
+        assert_eq!(PREHASH_P2_L0, 52);
+        assert_eq!(PREHASH_P2_L1, 11);
+        assert_eq!(PREHASH_P2_L1_SCALARS, 44);
+        assert_eq!(PREHASH_TAIL_L0, 103);
+        assert_eq!(PREHASH_TAIL_L1, 21);
+        assert_eq!(PREHASH_TAIL_L1_SCALARS, 84);
+        assert_eq!(PREHASH_TOTAL_L0, 489);
+        assert_eq!(PREHASH_TOTAL_L1, 100);
+        assert!(PREHASH_TOTAL_L0 <= 512);
+        assert!(PREHASH_TOTAL_L1 <= 128);
+
+        let params = poseidon2_params();
+        let cases = [
+            (DOMAIN_TAG_T1, PREHASH_T1_SCALARS, PREHASH_T1_L0, PREHASH_T1_L1),
+            (DOMAIN_TAG_P1, PREHASH_P1_SCALARS, PREHASH_P1_L0, PREHASH_P1_L1),
+            (DOMAIN_TAG_U2, PREHASH_U2_SCALARS, PREHASH_U2_L0, PREHASH_U2_L1),
+            (DOMAIN_TAG_P2, PREHASH_P2_SCALARS, PREHASH_P2_L0, PREHASH_P2_L1),
+            (
+                DOMAIN_TAG_TAIL,
+                PREHASH_TAIL_SCALARS,
+                PREHASH_TAIL_L0,
+                PREHASH_TAIL_L1,
+            ),
+        ];
+        for (tag, len, exp_l0, exp_l1) in cases {
+            let mut data = Vec::with_capacity(len);
+            for i in 0..len {
+                data.push(Fp64::from_u64((i as u64) * 37 + tag));
+            }
+            let (l0, l1) = poseidon2_tree_prehash_levels(tag, &data, &params);
+            assert_eq!(l0.len(), exp_l0 * POSEIDON2_CAP);
+            assert_eq!(l1.len(), exp_l1 * POSEIDON2_CAP);
+            assert_eq!(poseidon2_tree_prehash(tag, &data), l1);
+
+            // Domain separation check
+            assert_ne!(
+                poseidon2_tree_prehash_with_params(tag + 100, &data, &params),
+                l1
+            );
+
+            // Single-element tamper at start and end changes L1 digest
+            let mut tampered = data.clone();
+            tampered[0] = tampered[0].add(Fp64::ONE);
+            assert_ne!(
+                poseidon2_tree_prehash_with_params(tag, &tampered, &params),
+                l1
+            );
+            let mut tampered_end = data.clone();
+            tampered_end[len - 1] = tampered_end[len - 1].add(Fp64::ONE);
+            assert_ne!(
+                poseidon2_tree_prehash_with_params(tag, &tampered_end, &params),
+                l1
+            );
+        }
+
+        // Length binding: trailing zero element changes digest even within same L0 chunk
+        let a = [Fp64::from_u64(1), Fp64::from_u64(2)];
+        let b = [Fp64::from_u64(1), Fp64::from_u64(2), Fp64::ZERO];
+        assert_ne!(
+            poseidon2_tree_prehash_with_params(DOMAIN_TAG_T1, &a, &params),
+            poseidon2_tree_prehash_with_params(DOMAIN_TAG_T1, &b, &params)
+        );
     }
 }

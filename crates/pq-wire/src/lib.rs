@@ -1,8 +1,8 @@
-//! `pq-wire`: Canonical `no_std` (`alloc`) wire formats (`<= 65 KiB` typical with Golomb-Rice
-//! `k = 15` coding on `z_s`, `K1 = 4`, `K2 = 4`, `m_s = 32` rings / `8,192` scalars),
-//! `A_ring` binary Ring-SIS pre-hash, 4-permutation `SHAKE256` client Fiat-Shamir,
-//! `Fold255` challenge bijection, `Poseidon2-Q64` (`t=24, rate=20`), Stage-B public batch
-//! digest `D_pub`, and `DUMMY_NOOP_PUB` constants.
+//! `pq-wire`: Canonical `no_std` (`alloc`) wire formats (`~75.4 KiB` typical / `<= 80 KiB` ceiling
+//! with Golomb-Rice `k = 15` coding on `z_s`, `K1 = 4`, `K2 = 8`, `m_s = 16` rings / `4,096` scalars),
+//! parity-by-construction `z_0 = 2 * q_0 + c_i` (`q_0 in [-16, 15]`, `B_Z0 = 32`),
+//! `Poseidon2-Q64` (`t=24, rate=20, cap=4`) duplex sponge & 2-level causal parallel bulk pre-hash,
+//! `Fold255` challenge bijection, Stage-B public batch digest `D_pub`, and `DUMMY_NOOP_PUB` constants.
 //!
 //! Zero server dependencies.
 
@@ -25,31 +25,27 @@ pub const BATCH_SIZE: usize = 65_536;
 pub const PUBLIC_INPUTS_BYTES: usize = 168;
 
 pub const FLAG_ZS_RAW: u8 = 0x01;
-pub const MAX_CLIENT_PROOF_BYTES: usize = 81_920; // 80 KiB hard ceiling (~64.2 KiB typical)
+pub const MAX_CLIENT_PROOF_BYTES: usize = 81_920; // 80 KiB hard ceiling (~75.4 KiB typical, 78,036 B worst-case)
 
-// Client FS, A_ring, and Stage-B public digest domain separation tags
-pub const DOMAIN_FS: &[u8; 16] = b"FLUXE-PQ-FS-V3\0\0";
-pub const DOMAIN_ARING: &[u8] = b"FLUXE-PQ-ARING-V3";
+// Stage-B public digest domain separation tag
 pub const DOMAIN_PUB: &[u8; 16] = b"FLUXE-PQ-PUB-V3\0";
 
-pub const H_U_COEFFS: usize = 28; // 28 Fp64 = 224 B (162.445b PQ SIS)
-pub const H_U_BYTES: usize = H_U_COEFFS * 8; // 224 B
-pub const H_FOLD_COEFFS: usize = 4; // 4 Fp64 = 32 B
-pub const H_FOLD_BYTES: usize = H_FOLD_COEFFS * 8; // 32 B
-pub const FS_MSG_BYTES: usize = 16 + PUBLIC_INPUTS_BYTES + H_U_BYTES + H_FOLD_BYTES; // 440 B -> 4 Keccak perms
-
-pub const ARING_BASE_LEN: usize = 65_536;
 pub const U_LABEL_COEFFS: usize = 512; // 2 * 256
 pub const U_LABEL_BITS: usize = 45; // L = 2^45
-pub const U_LABEL_CHUNKS: usize = 90; // 512 * 45 / 256 = 90 chunks of 256 bits
 
-// Structural sizes
+// Structural sizes (K1 = 4, K2 = 8, m_s = 16 rings / 4,096 scalars, 161.65b PQ MSIS)
 pub const K1: usize = 4;
-pub const K2: usize = 4;
-pub const M_S_RINGS: usize = 32;
-pub const M_S_SCALARS: usize = M_S_RINGS * RING_DIM_256; // 8,192
+pub const K2: usize = 8;
+pub const M_S_RINGS: usize = 16;
+pub const M_S_SCALARS: usize = M_S_RINGS * RING_DIM_256; // 4,096
 pub const B_ZS: i64 = 250_000;
-pub const B_Z0: i64 = 31;
+pub const B_RE: i64 = 500_000;
+pub const B2_SQ: u128 = 25_000_000_000_000; // 45-bit unsigned slack
+pub const B_Z0: i64 = 32;
+pub const Z0_MIN: i64 = -32;
+pub const Z0_MAX: i64 = 31;
+pub const Q0_MIN: i64 = -16;
+pub const Q0_MAX: i64 = 15;
 
 // Wire field sizes
 pub const CLIENT_HEADER_BYTES: usize = 16;
@@ -58,17 +54,18 @@ pub const CLIENT_T1_COEFFS: usize = K1 * 512; // 2,048 Fp64 = 16,384 B
 pub const CLIENT_R1_ROW_ROUNDS: usize = 17;
 pub const CLIENT_R1_COL_ROUNDS: usize = 17;
 pub const CLIENT_P1_COEFFS: usize = K1 * 64 - 1; // 255 Ext2 = 4,080 B
-pub const CLIENT_U2_COEFFS: usize = K2 * 512; // 2,048 Fp64 = 16,384 B
+pub const CLIENT_U2_COEFFS: usize = K2 * 512; // 4,096 Fp64 = 32,768 B
 pub const CLIENT_R2_ROUNDS: usize = 15;
-pub const CLIENT_P2_COEFFS: usize = K2 * 64 - 1; // 255 Ext2 = 4,080 B
+pub const CLIENT_P2_COEFFS: usize = K2 * 64 - 1; // 511 Ext2 = 8,176 B
 pub const CLIENT_PS_REST_COEFFS: usize = 255; // 255 Ext2 = 4,080 B
-pub const CLIENT_Z0_PACKED_BYTES: usize = 256 * 6 / 8; // 192 B
+pub const CLIENT_Q0_PACKED_BYTES: usize = RING_DIM_256 * 5 / 8; // 160 B (5 bits/coeff for q_0 in [-16, 15])
+pub const CLIENT_Z0_PACKED_BYTES: usize = RING_DIM_256 * 6 / 8; // 192 B (6 bits/coeff for z_0 = 2*q_0 + c_i in [-32, 31])
 
-pub const CLIENT_ZS_RAW_BYTES: usize = M_S_SCALARS * 19 / 8; // 19,456 B
-pub const CLIENT_ZS_SIGNS_BYTES: usize = M_S_SCALARS / 8; // 1,024 B
-pub const CLIENT_ZS_LO15_BYTES: usize = M_S_SCALARS * 15 / 8; // 15,360 B
+pub const CLIENT_ZS_RAW_BYTES: usize = M_S_SCALARS * 19 / 8; // 9,728 B
+pub const CLIENT_ZS_SIGNS_BYTES: usize = M_S_SCALARS / 8; // 512 B
+pub const CLIENT_ZS_LO15_BYTES: usize = M_S_SCALARS * 15 / 8; // 7,680 B
 pub const CLIENT_ZS_MIN_GR_BYTES: usize =
-    CLIENT_ZS_SIGNS_BYTES + CLIENT_ZS_LO15_BYTES + (M_S_SCALARS / 8); // 17,408 B
+    CLIENT_ZS_SIGNS_BYTES + CLIENT_ZS_LO15_BYTES + (M_S_SCALARS / 8); // 8,704 B
 pub const CLIENT_MAX_HINTS_BYTES: usize = 128;
 
 pub const CLIENT_FIXED_BYTES: usize = CLIENT_HEADER_BYTES
@@ -83,7 +80,7 @@ pub const CLIENT_FIXED_BYTES: usize = CLIENT_HEADER_BYTES
     + CLIENT_PS_REST_COEFFS * 16
     + CLIENT_Z0_PACKED_BYTES
     + 2 // u16 z_s_coded_len
-    + 2; // u16 hints_len -> 47,700 B
+    + 2; // u16 hints_len -> 68,180 B
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum WireError {
@@ -170,10 +167,11 @@ impl PublicInputs {
     }
 }
 
-/// Deterministic constant-time bijection `Fold255(seed: [u8; 32]) -> [u8; 256]` onto $\mathcal{C}_{255}$:
-/// $\{ c \in \{0,1\}^{256} : \mathrm{wt}(c) < 128 \} \cup \{ \mathrm{wt}(c) = 128 \land c_{255} = 0 \}$.
+/// Deterministic constant-time bijection `Fold255(seed: [u8; 32]) -> ([u8; 256], u8)` onto $\mathcal{C}_{255}$:
+/// $\{ c \in \{0,1\}^{256} : \mathrm{wt}(c) < 128 \} \cup \{ \mathrm{wt}(c) = 128 \land c_{255} = 0 \}$,
+/// also returning `flip in {0, 1}`.
 #[inline]
-pub fn fold255(seed: &[u8; 32]) -> [u8; RING_DIM_256] {
+pub fn fold255_with_flip(seed: &[u8; 32]) -> ([u8; RING_DIM_256], u8) {
     let mut b = [0u8; RING_DIM_256];
     let mut hw = 0usize;
     let mut k = 0usize;
@@ -190,7 +188,33 @@ pub fn fold255(seed: &[u8; 32]) -> [u8; RING_DIM_256] {
         c[k] = b[k] ^ flip;
         k += 1;
     }
-    c
+    (c, flip)
+}
+
+/// Deterministic constant-time bijection `Fold255(seed: [u8; 32]) -> [u8; 256]` onto $\mathcal{C}_{255}$:
+/// $\{ c \in \{0,1\}^{256} : \mathrm{wt}(c) < 128 \} \cup \{ \mathrm{wt}(c) = 128 \land c_{255} = 0 \}$.
+#[inline]
+pub fn fold255(seed: &[u8; 32]) -> [u8; RING_DIM_256] {
+    fold255_with_flip(seed).0
+}
+
+/// Convert `4` canonical `Fp64` limbs squeezed from `FoldTranscript` into `32` little-endian bytes.
+#[inline]
+pub fn seed_c_bytes_from_limbs(limbs: &[Fp64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, limb) in limbs.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_u64().to_le_bytes());
+    }
+    out
+}
+
+/// Derive `(seed_c_bytes, c_i in C_255, flip in {0, 1})` directly from `4` canonical `Fp64`
+/// challenge limbs squeezed from `FoldTranscript`.
+#[inline]
+pub fn derive_c255_from_limbs(limbs: &[Fp64; 4]) -> ([u8; 32], [u8; RING_DIM_256], u8) {
+    let seed_c = seed_c_bytes_from_limbs(limbs);
+    let (c_i, flip) = fold255_with_flip(&seed_c);
+    (seed_c, c_i, flip)
 }
 
 /// Verify that `c` is a valid member of $\mathcal{C}_{255}$.
@@ -206,188 +230,141 @@ pub fn is_valid_c255(c: &[u8; RING_DIM_256]) -> bool {
     hw < 128 || (hw == 128 && c[255] == 0)
 }
 
-/// Structured binary Ring-SIS matrix `A_ring` (`n = 28`, `m = 23,040` bits, `162.445`-bit PQ SIS)
-/// backed by a single 65,536-element `Fp64` table (`512 KiB`).
-#[derive(Clone, Debug)]
-pub struct ARingPrehash {
-    pub seed_32b: [u8; 32],
-    pub a_base: Vec<Fp64>,
+/// Build the canonical `2,046`-scalar Transport + Challenge Tail:
+/// `[u1_fp (512), p_s_rest (255 Ext2 = 510), p_y (256 Ext2 = 512), u_quant_i (512)]`.
+pub fn build_challenge_tail(
+    u1_fp: &[Fp64; 512],
+    p_s_rest: &[Fp64Ext2],
+    p_y: &[Fp64Ext2; RING_DIM_256],
+    u_quant_i: &[u64; U_LABEL_COEFFS],
+) -> Vec<Fp64> {
+    debug_assert_eq!(p_s_rest.len(), CLIENT_PS_REST_COEFFS);
+    let mut tail = Vec::with_capacity(poseidon2::PREHASH_TAIL_SCALARS);
+    tail.extend_from_slice(u1_fp);
+    for x in p_s_rest {
+        tail.push(x.c0);
+        tail.push(x.c1);
+    }
+    for x in p_y {
+        tail.push(x.c0);
+        tail.push(x.c1);
+    }
+    for &u in u_quant_i {
+        debug_assert!(u < (1u64 << U_LABEL_BITS));
+        tail.push(Fp64::from_canonical_u64(u));
+    }
+    debug_assert_eq!(tail.len(), poseidon2::PREHASH_TAIL_SCALARS);
+    tail
 }
 
-impl ARingPrehash {
-    pub fn from_seed(seed_32b: [u8; 32]) -> Self {
-        let mut h = Shake256::new();
-        h.update(DOMAIN_ARING);
-        h.update(&seed_32b);
-        let mut r = h.finalize_xof();
-        let mut raw = vec![0u8; ARING_BASE_LEN * 8];
-        r.read(&mut raw);
-        let mut a_base = Vec::with_capacity(ARING_BASE_LEN);
-        for chunk in raw.chunks_exact(8) {
-            a_base.push(Fp64::from_u64(u64::from_le_bytes(chunk.try_into().unwrap())));
-        }
-        Self { seed_32b, a_base }
+/// Construct `z_0 = 2 * q_0 + c_i` in `[-32, 31]` from `q_0 in [-16, 15]` and `c_i in {0, 1}`
+/// so `z_0[j] mod 2 == c_i[j]` holds by construction.
+#[inline]
+pub fn z0_from_q0_and_c(
+    q0: &[i64; RING_DIM_256],
+    c: &[u8; RING_DIM_256],
+) -> [i64; RING_DIM_256] {
+    let mut z0 = [0i64; RING_DIM_256];
+    for j in 0..RING_DIM_256 {
+        debug_assert!((Q0_MIN..=Q0_MAX).contains(&q0[j]));
+        debug_assert!(c[j] <= 1);
+        z0[j] = (q0[j] << 1) + (c[j] as i64);
     }
-
-    /// Compute `h_U = A_ring * bits(U_i)` (`28` `Fp64` elements).
-    pub fn hash_u_labels(&self, u_labels: &[u64; U_LABEL_COEFFS]) -> [Fp64; H_U_COEFFS] {
-        let mut chunk_words = [[0u64; 4]; U_LABEL_CHUNKS];
-        for ring_idx in 0..2 {
-            let u_ring = &u_labels[ring_idx * RING_DIM_256..(ring_idx + 1) * RING_DIM_256];
-            for bit_plane in 0..U_LABEL_BITS {
-                let s = ring_idx * U_LABEL_BITS + bit_plane;
-                for w in 0..4 {
-                    let mut mask = 0u64;
-                    let base = w * 64;
-                    for lane in 0..64 {
-                        let bit = (u_ring[base + lane] >> bit_plane) & 1;
-                        mask |= bit << lane;
-                    }
-                    chunk_words[s][w] = mask;
-                }
-            }
-        }
-
-        #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { hash_u_labels_avx2(&self.a_base, &chunk_words) };
-        }
-
-        let mask_idx = ARING_BASE_LEN - 1;
-        let mut out = [Fp64::ZERO; H_U_COEFFS];
-        for r in 0..H_U_COEFFS {
-            let mut acc = 0u128;
-            for s in 0..U_LABEL_CHUNKS {
-                let start = ((r * U_LABEL_CHUNKS + s) * RING_DIM_256) & mask_idx;
-                let a_slice = &self.a_base[start..start + RING_DIM_256];
-                for w in 0..4 {
-                    let mut bits = chunk_words[s][w];
-                    let base = w * 64;
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        acc += a_slice[base + tz].to_u64() as u128;
-                    }
-                }
-            }
-            out[r] = Fp64::from_u128(acc);
-        }
-        out
-    }
+    z0
 }
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn hash_u_labels_avx2(
-    a_base: &[Fp64],
-    chunk_words: &[[u64; 4]; U_LABEL_CHUNKS],
-) -> [Fp64; H_U_COEFFS] {
-    use core::arch::x86_64::*;
-    const fn make_lut() -> [[u64; 4]; 16] {
-        let mut t = [[0u64; 4]; 16];
-        let mut n = 0usize;
-        while n < 16 {
-            let mut j = 0usize;
-            while j < 4 {
-                t[n][j] = if ((n >> j) & 1) != 0 { u64::MAX } else { 0 };
-                j += 1;
-            }
-            n += 1;
+/// Extract exact quotient `q_0[j] = (z_0[j] - c_i[j]) / 2` in `[-16, 15]`,
+/// returning `None` if parity fails (`(z_0[j] - c_i[j]) & 1 != 0`), `c[j] > 1`, or `q_0[j] !in [-16, 15]`.
+#[inline]
+pub fn q0_from_z0_and_c(
+    z0: &[i64; RING_DIM_256],
+    c: &[u8; RING_DIM_256],
+) -> Option<[i64; RING_DIM_256]> {
+    let mut q0 = [0i64; RING_DIM_256];
+    for j in 0..RING_DIM_256 {
+        if c[j] > 1 {
+            return None;
         }
-        t
+        let diff = z0[j] - (c[j] as i64);
+        if (diff & 1) != 0 {
+            return None;
+        }
+        let q = diff >> 1;
+        if !(Q0_MIN..=Q0_MAX).contains(&q) {
+            return None;
+        }
+        q0[j] = q;
     }
-    static LUT: [[u64; 4]; 16] = make_lut();
-
-    unsafe {
-        let m32 = _mm256_set1_epi64x(0xFFFF_FFFFi64);
-        let mask_idx = ARING_BASE_LEN - 1;
-        let mut acc_lo = [_mm256_setzero_si256(); H_U_COEFFS];
-        let mut acc_hi = [_mm256_setzero_si256(); H_U_COEFFS];
-        let mut blk_masks = [_mm256_setzero_si256(); 10 * 64];
-
-        let mut s_blk = 0usize;
-        while s_blk < U_LABEL_CHUNKS {
-            for b in 0..10 {
-                let s = s_blk + b;
-                let dst = &mut blk_masks[b * 64..(b + 1) * 64];
-                for w in 0..4 {
-                    let word = chunk_words[s][w];
-                    for nib in 0..16 {
-                        let idx = ((word >> (nib * 4)) & 0xF) as usize;
-                        dst[w * 16 + nib] =
-                            _mm256_loadu_si256(LUT[idx].as_ptr() as *const __m256i);
-                    }
-                }
-            }
-            for r in 0..H_U_COEFFS {
-                let mut alo = acc_lo[r];
-                let mut ahi = acc_hi[r];
-                for b in 0..10 {
-                    let s = s_blk + b;
-                    let start = ((r * U_LABEL_CHUNKS + s) * RING_DIM_256) & mask_idx;
-                    let a_ptr = a_base.as_ptr().add(start) as *const __m256i;
-                    let m_ptr = blk_masks.as_ptr().add(b * 64);
-                    for c in 0..64 {
-                        let av = _mm256_loadu_si256(a_ptr.add(c));
-                        let mv = *m_ptr.add(c);
-                        let masked = _mm256_and_si256(av, mv);
-                        alo = _mm256_add_epi64(alo, _mm256_and_si256(masked, m32));
-                        ahi = _mm256_add_epi64(ahi, _mm256_srli_epi64(masked, 32));
-                    }
-                }
-                acc_lo[r] = alo;
-                acc_hi[r] = ahi;
-            }
-            s_blk += 10;
-        }
-
-        let mut out = [Fp64::ZERO; H_U_COEFFS];
-        for r in 0..H_U_COEFFS {
-            let mut t0 = [0u64; 4];
-            let mut t1 = [0u64; 4];
-            _mm256_storeu_si256(t0.as_mut_ptr() as *mut __m256i, acc_lo[r]);
-            _mm256_storeu_si256(t1.as_mut_ptr() as *mut __m256i, acc_hi[r]);
-            let h0 = (t0[0] + t0[1] + t0[2] + t0[3]) as u128;
-            let h1 = (t1[0] + t1[1] + t1[2] + t1[3]) as u128;
-            out[r] = Fp64::from_u128(h0 + (h1 << 32));
-        }
-        out
-    }
+    Some(q0)
 }
 
-/// Build the exact `440`-byte client FS message:
-/// `DOMAIN_FS [16 B] || pub_i [168 B] || h_U [224 B] || h_fold_i [32 B]`.
-pub fn build_fs_message(
-    pub_inputs: &PublicInputs,
-    h_u: &[Fp64; H_U_COEFFS],
-    h_fold: &[Fp64; H_FOLD_COEFFS],
-) -> [u8; FS_MSG_BYTES] {
-    let mut msg = [0u8; FS_MSG_BYTES];
-    msg[0..16].copy_from_slice(DOMAIN_FS);
-    msg[16..184].copy_from_slice(&pub_inputs.to_bytes());
-    let mut off = 184;
-    for &x in h_u {
-        msg[off..off + 8].copy_from_slice(&x.to_u64().to_le_bytes());
-        off += 8;
+/// Pack `256` signed quotients `q_0 in [-16, 15]` as `q_0 + 16 in [0, 31]`
+/// (`5` bits/coeff LSB-first -> exact `160 B`).
+pub fn pack_q0(q0: &[i64; RING_DIM_256]) -> [u8; CLIENT_Q0_PACKED_BYTES] {
+    let mut out = [0u8; CLIENT_Q0_PACKED_BYTES];
+    let mut bit_pos = 0usize;
+    for &v in q0 {
+        debug_assert!((Q0_MIN..=Q0_MAX).contains(&v));
+        let shifted = (v - Q0_MIN) as u64;
+        for b in 0..5 {
+            if ((shifted >> b) & 1) != 0 {
+                out[bit_pos >> 3] |= 1u8 << (bit_pos & 7);
+            }
+            bit_pos += 1;
+        }
     }
-    for &x in h_fold {
-        msg[off..off + 8].copy_from_slice(&x.to_u64().to_le_bytes());
-        off += 8;
-    }
-    debug_assert_eq!(off, FS_MSG_BYTES);
-    msg
+    out
 }
 
-/// Derive `(seed_c, c_i in C_255)` via exact 4-permutation `SHAKE256`.
-pub fn derive_fs_challenge(
-    pub_inputs: &PublicInputs,
-    h_u: &[Fp64; H_U_COEFFS],
-    h_fold: &[Fp64; H_FOLD_COEFFS],
-) -> ([u8; 32], [u8; RING_DIM_256]) {
-    let msg = build_fs_message(pub_inputs, h_u, h_fold);
-    let seed_c = Shake256::digest::<32>(&msg);
-    let c_i = fold255(&seed_c);
-    (seed_c, c_i)
+/// Unpack `160 B` into `256` signed quotients `q_0 in [-16, 15]` (exact 5-bit bijection).
+pub fn unpack_q0(bytes: &[u8; CLIENT_Q0_PACKED_BYTES]) -> [i64; RING_DIM_256] {
+    let mut out = [0i64; RING_DIM_256];
+    let mut bit_pos = 0usize;
+    for slot in &mut out {
+        let mut val = 0u64;
+        for b in 0..5 {
+            let bit = ((bytes[bit_pos >> 3] >> (bit_pos & 7)) & 1) as u64;
+            val |= bit << b;
+            bit_pos += 1;
+        }
+        *slot = (val as i64) + Q0_MIN;
+    }
+    out
+}
+
+/// Pack `256` signed integers `z_0 = 2 * q_0 + c_i in [-32, 31]` as `z_0 + 32 in [0, 63]`
+/// (`6` bits/coeff LSB-first -> `192 B`, where bit 0 is `c_i` and bits `1..6` are `q_0 + 16`).
+pub fn pack_z0(z0: &[i64; RING_DIM_256]) -> [u8; CLIENT_Z0_PACKED_BYTES] {
+    let mut out = [0u8; CLIENT_Z0_PACKED_BYTES];
+    let mut bit_pos = 0usize;
+    for &v in z0 {
+        debug_assert!((Z0_MIN..=Z0_MAX).contains(&v));
+        let shifted = (v - Z0_MIN) as u64;
+        for b in 0..6 {
+            if ((shifted >> b) & 1) != 0 {
+                out[bit_pos >> 3] |= 1u8 << (bit_pos & 7);
+            }
+            bit_pos += 1;
+        }
+    }
+    out
+}
+
+/// Unpack `192 B` into `256` signed integers `z_0 in [-32, 31]` (exact 6-bit bijection:
+/// bit 0 is parity `c_i`, bits `1..6` are `q_0 + 16` with `q_0 in [-16, 15]`).
+pub fn unpack_z0(bytes: &[u8; CLIENT_Z0_PACKED_BYTES]) -> [i64; RING_DIM_256] {
+    let mut out = [0i64; RING_DIM_256];
+    let mut bit_pos = 0usize;
+    for slot in &mut out {
+        let mut val = 0u64;
+        for b in 0..6 {
+            let bit = ((bytes[bit_pos >> 3] >> (bit_pos & 7)) & 1) as u64;
+            val |= bit << b;
+            bit_pos += 1;
+        }
+        *slot = (val as i64) + Z0_MIN;
+    }
+    out
 }
 
 /// Compute Stage-B public batch digest `D_pub` (`32 B`):
@@ -404,9 +381,9 @@ pub fn compute_d_pub(pubs: &[PublicInputs]) -> [u8; 32] {
     out
 }
 
-/// Canonical encoding of `z_s` (`8,192` signed scalars in `[-250_000, 250_000]`):
-/// - Golomb-Rice `k = 15`: `signs (1,024 B) || lo15 (15,360 B) || unary_q (LSB-first, 0-padded)`,
-/// - Falls back to `FLAG_ZS_RAW` (exact `19,456 B`, 19-bit biased `+ 250_000`) if GR reaches `19,456 B`.
+/// Canonical encoding of `z_s` (`4,096` signed scalars in `[-250_000, 250_000]`):
+/// - Golomb-Rice `k = 15`: `signs (512 B) || lo15 (7,680 B) || unary_q (LSB-first, 0-padded)`,
+/// - Falls back to `FLAG_ZS_RAW` (exact `9,728 B`, 19-bit biased `+ 250_000`) if GR reaches `9,728 B`.
 pub fn encode_zs(z_s: &[i64]) -> Result<(u8, Vec<u8>), WireError> {
     if z_s.len() != M_S_SCALARS {
         return Err(WireError::InvalidLength);
@@ -468,7 +445,7 @@ pub fn encode_zs(z_s: &[i64]) -> Result<(u8, Vec<u8>), WireError> {
     }
 }
 
-/// Raw canonical 19-bit shifted encoding (`z_s + 250_000 in [0, 500_000]`), `19,456 B`.
+/// Raw canonical 19-bit shifted encoding (`z_s + 250_000 in [0, 500_000]`), `9,728 B`.
 pub fn encode_zs_raw(z_s: &[i64]) -> Result<Vec<u8>, WireError> {
     if z_s.len() != M_S_SCALARS {
         return Err(WireError::InvalidLength);
@@ -490,11 +467,11 @@ pub fn encode_zs_raw(z_s: &[i64]) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-/// Strict canonical decoding of `z_s` (`8,192` scalars in `[-250_000, 250_000]`).
+/// Strict canonical decoding of `z_s` (`4,096` scalars in `[-250_000, 250_000]`).
 ///
 /// Rejects:
 /// - unknown flag bits (`flags & !FLAG_ZS_RAW != 0`),
-/// - length mismatch (`> 19,456 B` or `< 17,408 B` for GR, `!= 19,456 B` for raw),
+/// - length mismatch (`>= 9,728 B` or `< 8,704 B` for GR, `!= 9,728 B` for raw),
 /// - `-0` (`sign == 1 && abs == 0`),
 /// - overlong unary quotients (`q > 7`),
 /// - `|z_s[j]| > 250_000`,
@@ -888,41 +865,64 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_and_4perm_shake256_fs_determinism() {
-        let a_ring = ARingPrehash::from_seed([0x42u8; 32]);
-        let mut u_labels = [0u64; U_LABEL_COEFFS];
-        for i in 0..U_LABEL_COEFFS {
-            u_labels[i] =
-                ((i as u64).wrapping_mul(0x1234_5678_9ABC)) & ((1u64 << U_LABEL_BITS) - 1);
-        }
-        let h_u = a_ring.hash_u_labels(&u_labels);
-        for r in 0..H_U_COEFFS {
-            let mut expected = Fp64::ZERO;
-            for ring_idx in 0..2 {
-                for bit_plane in 0..U_LABEL_BITS {
-                    let s = ring_idx * U_LABEL_BITS + bit_plane;
-                    for t in 0..RING_DIM_256 {
-                        let bit = (u_labels[ring_idx * RING_DIM_256 + t] >> bit_plane) & 1;
-                        if bit != 0 {
-                            let idx = ((r * U_LABEL_CHUNKS + s) * RING_DIM_256 + t) % ARING_BASE_LEN;
-                            expected = expected.add(a_ring.a_base[idx]);
-                        }
-                    }
-                }
-            }
-            assert_eq!(h_u[r], expected, "h_U mismatch at row {r}");
-        }
-
-        let h_fold = [
-            Fp64::from_u64(1),
-            Fp64::from_u64(2),
-            Fp64::from_u64(3),
-            Fp64::from_u64(4),
+    fn q0_z0_parity_packing_and_seed_c_limbs_determinism() {
+        let limbs = [
+            Fp64::from_u64(0x1122_3344_5566_7788),
+            Fp64::from_u64(0x99AA_BBCC_DDEE_FF00),
+            Fp64::from_u64(0x0123_4567_89AB_CDEF),
+            Fp64::from_u64(MODULUS - 1),
         ];
-        let (seed_c, c_i) = derive_fs_challenge(&DUMMY_NOOP_PUB, &h_u, &h_fold);
+        let (seed_c, c_i, flip) = derive_c255_from_limbs(&limbs);
         assert!(is_valid_c255(&c_i));
+        assert!(flip <= 1);
         assert_eq!(fold255(&seed_c), c_i);
-        assert_eq!(FS_MSG_BYTES, 440);
+        assert_eq!(seed_c_bytes_from_limbs(&limbs), seed_c);
+
+        // Exact bijection for q_0 in [-16, 15] <-> z_0 = 2*q_0 + c_i in [-32, 31]
+        let mut q0 = [0i64; RING_DIM_256];
+        for j in 0..RING_DIM_256 {
+            q0[j] = ((j % 32) as i64) + Q0_MIN;
+        }
+        let q0_packed = pack_q0(&q0);
+        assert_eq!(q0_packed.len(), 160);
+        assert_eq!(unpack_q0(&q0_packed), q0);
+
+        let z0 = z0_from_q0_and_c(&q0, &c_i);
+        for j in 0..RING_DIM_256 {
+            assert!((Z0_MIN..=Z0_MAX).contains(&z0[j]));
+            assert_eq!(z0[j].rem_euclid(2) as u8, c_i[j]);
+        }
+        assert_eq!(q0_from_z0_and_c(&z0, &c_i), Some(q0));
+
+        let z0_packed = pack_z0(&z0);
+        assert_eq!(z0_packed.len(), 192);
+        assert_eq!(unpack_z0(&z0_packed), z0);
+
+        // Parity mismatch rejected by q0_from_z0_and_c
+        let mut bad_z0 = z0;
+        bad_z0[0] ^= 1;
+        assert_eq!(q0_from_z0_and_c(&bad_z0, &c_i), None);
+
+        // +32 (q_0 = 16) and -33 (q_0 = -17) rejected by q0_from_z0_and_c
+        let mut oob_hi = z0;
+        oob_hi[0] = 32;
+        let mut c0 = c_i;
+        c0[0] = 0;
+        assert_eq!(q0_from_z0_and_c(&oob_hi, &c0), None);
+        let mut oob_lo = z0;
+        oob_lo[0] = -33;
+        c0[0] = 1;
+        assert_eq!(q0_from_z0_and_c(&oob_lo, &c0), None);
+
+        // Tail builder length & pre-hash check
+        let u1_fp = [Fp64::from_u64(5); 512];
+        let p_s_rest = vec![Fp64Ext2::ONE; CLIENT_PS_REST_COEFFS];
+        let p_y = [Fp64Ext2::ZERO; RING_DIM_256];
+        let u_quant_i = [42u64; U_LABEL_COEFFS];
+        let tail = build_challenge_tail(&u1_fp, &p_s_rest, &p_y, &u_quant_i);
+        assert_eq!(tail.len(), poseidon2::PREHASH_TAIL_SCALARS);
+        let l1 = poseidon2::poseidon2_tree_prehash(poseidon2::DOMAIN_TAG_TAIL, &tail);
+        assert_eq!(l1.len(), poseidon2::PREHASH_TAIL_L1_SCALARS);
     }
 
     #[test]

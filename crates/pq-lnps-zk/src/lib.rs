@@ -1,10 +1,13 @@
 //! `pq-lnps-zk`: Constant-time Client Prover & Full Verifier (`no_std` + `alloc`).
 //!
-//! - `pq-fold` (`K1=4 -> 128`, `K2=4 -> 32`, `m_s = 32` rings / `8,192` scalars, `Poseidon2-Q64` `t=24`)
+//! - `pq-fold` (`K1=4 -> 128`, `K2=8 -> 16`, `m_s = 16` rings / `4,096` scalars, `161.65b` PQ MSIS,
+//!   `Poseidon2-Q64` `t=24` with 2-level causal parallel bulk pre-hash)
 //! - Constant-time iterative coset transport (`sigma_0=2.6, sigma_s=sigma_e=40_000`)
+//! - Parity-by-construction `z_0 = 2 * q_0 + c_i` (`q_0 in [-16, 15]`, `B_Z0 = 32`)
 //! - Quantized commitment labels (`L = 2^45`) + compact local hints
-//! - Canonical Golomb-Rice `k=15` coding on `z_s` (`FLAG_ZS_RAW` fallback), `B_2^2 = 33e12` (45b slack)
-//! - Target wire size `~64.2 KiB`.
+//! - Unified `Poseidon2-Q64` Fiat-Shamir (`seed_c_limbs[0..4]` -> `Fold255` -> `(c_i, flip)`)
+//! - Canonical Golomb-Rice `k=15` coding on `z_s` (`FLAG_ZS_RAW` fallback), `B_2^2 = 25e12` (45b slack)
+//! - Target wire size `~75.4 KiB` (`<= 80 KiB` hard ceiling).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -16,8 +19,8 @@ pub mod transport;
 use alloc::vec;
 use alloc::vec::Vec;
 use pq_fold::{
-    FoldError, FoldParams, FoldProof, M_E_SCALARS, M_S_RINGS, M_S_SCALARS, RANK, ROWS, prove_fold,
-    verify_fold_skeleton_factored,
+    DOMAIN_TAG_TAIL, FoldError, FoldParams, FoldProof, M_E_SCALARS, M_S_RINGS, M_S_SCALARS, RANK,
+    ROWS, prove_fold, verify_fold_skeleton_factored,
 };
 use pq_ring::{Fp64, Fp64Ext2, MODULUS, RING_DIM_256, Rq256, Rq256LimbNtt, ShortNtt256};
 use pq_spend_circuit::{
@@ -25,10 +28,15 @@ use pq_spend_circuit::{
     layout,
 };
 use pq_wire::shake256::Shake256;
+pub use pq_wire::{
+    B_RE, B_Z0, B_ZS, B2_SQ, CLIENT_Q0_PACKED_BYTES, CLIENT_Z0_PACKED_BYTES, Q0_MAX, Q0_MIN,
+    Z0_MAX, Z0_MIN, build_challenge_tail, pack_q0, pack_z0, q0_from_z0_and_c, unpack_q0, unpack_z0,
+    z0_from_q0_and_c,
+};
 use pq_wire::{
-    ARingPrehash, CLIENT_MAX_HINTS_BYTES, CLIENT_Z0_PACKED_BYTES, ClientPqProof, FLAG_ZS_RAW,
-    H_FOLD_COEFFS, H_U_COEFFS, MAX_CLIENT_PROOF_BYTES, PROTOCOL_VERSION, PublicInputs,
-    U_LABEL_COEFFS, WireError, decode_zs, derive_fs_challenge, encode_zs, is_valid_c255,
+    CLIENT_MAX_HINTS_BYTES, ClientPqProof, FLAG_ZS_RAW, MAX_CLIENT_PROOF_BYTES, PROTOCOL_VERSION,
+    PublicInputs, U_LABEL_COEFFS, WireError, decode_zs, derive_c255_from_limbs, encode_zs,
+    is_valid_c255,
 };
 use subtle::{Choice, ConditionallySelectable};
 use zeroize::Zeroize;
@@ -48,11 +56,6 @@ pub const CDT_STEP_LOG2: u32 = 14;
 pub const CDT_BUCKETS: usize = 32;
 pub const W_MAX: usize = 128;
 pub const B_MAX_Q60: u128 = ((1u128 << 60) * 74) / 100;
-
-pub const B_Z0: i64 = 31;
-pub const B_ZS: i64 = 250_000;
-pub const B_RE: i64 = 500_000;
-pub const B2_SQ: u128 = 33_000_000_000_000; // 45-bit unsigned slack
 
 pub const DOMAIN_DELTA: &[u8] = b"FLUXE-PQ-DELTA-V3";
 
@@ -358,44 +361,6 @@ pub fn split_u_trunc(
     (u1_scaled, u1_fp, u0_ints)
 }
 
-/// Pack `256` signed integers in `[-31, +31]` as `z_0 + 31 in [0, 62]` (6 bits LSB-first -> `192 B`).
-pub fn pack_z0(z0: &[i64; RING_DIM_256]) -> [u8; CLIENT_Z0_PACKED_BYTES] {
-    let mut out = [0u8; CLIENT_Z0_PACKED_BYTES];
-    let mut bit_pos = 0usize;
-    for &v in z0 {
-        debug_assert!((-B_Z0..=B_Z0).contains(&v));
-        let shifted = (v + B_Z0) as u64;
-        for b in 0..6 {
-            if ((shifted >> b) & 1) != 0 {
-                out[bit_pos >> 3] |= 1u8 << (bit_pos & 7);
-            }
-            bit_pos += 1;
-        }
-    }
-    out
-}
-
-/// Unpack `192 B` into `256` signed integers in `[-31, +31]`, rejecting out-of-range `63`.
-pub fn unpack_z0(
-    bytes: &[u8; CLIENT_Z0_PACKED_BYTES],
-) -> Result<[i64; RING_DIM_256], ClientVerifyError> {
-    let mut out = [0i64; RING_DIM_256];
-    let mut bit_pos = 0usize;
-    for slot in &mut out {
-        let mut val = 0u64;
-        for b in 0..6 {
-            let bit = ((bytes[bit_pos >> 3] >> (bit_pos & 7)) & 1) as u64;
-            val |= bit << b;
-            bit_pos += 1;
-        }
-        if val > (2 * B_Z0) as u64 {
-            return Err(ClientVerifyError::NormBoundExceeded);
-        }
-        *slot = (val as i64) - B_Z0;
-    }
-    Ok(out)
-}
-
 /// Encode `512` ternary hints `h in {-1, 0, +1}`:
 /// `64 B` primary bitmask (`1` iff `h[k] != 0`) + `ceil(nz / 8)` sign bytes (`0 -> +1`, `1 -> -1`).
 pub fn encode_u_hints(hints: &[i8; U_LABEL_COEFFS]) -> Vec<u8> {
@@ -461,7 +426,6 @@ pub struct ClientPublicParams {
     pub seed_32b: [u8; 32],
     pub circuit: CircuitParams,
     pub fold: FoldParams,
-    pub a_ring: ARingPrehash,
     pub delta: [Rq256; N_ZK_RINGS],
 }
 
@@ -469,7 +433,6 @@ impl ClientPublicParams {
     pub fn from_seed(seed_32b: [u8; 32]) -> Self {
         let s_c = Shake256::digest::<32>(&[b"FLUXE-PQ-PP-CIRCUIT-V3".as_slice(), &seed_32b].concat());
         let s_f = Shake256::digest::<32>(&[b"FLUXE-PQ-PP-FOLD-V3".as_slice(), &seed_32b].concat());
-        let s_a = Shake256::digest::<32>(&[b"FLUXE-PQ-PP-ARING-V3".as_slice(), &seed_32b].concat());
 
         let mut h_d = Shake256::new();
         h_d.update(DOMAIN_DELTA);
@@ -492,7 +455,6 @@ impl ClientPublicParams {
             seed_32b,
             circuit: CircuitParams::from_seed(s_c),
             fold: FoldParams::from_seed(s_f),
-            a_ring: ARingPrehash::from_seed(s_a),
             delta,
         }
     }
@@ -610,8 +572,11 @@ pub struct VerifiedClientExtract {
     pub u_i: [Rq256; N_ZK_RINGS],
     pub u1_fp: [Fp64; N_ZK_ROWS],
     pub u0_ints: [i64; N_ZK_ROWS],
-    pub u_labels: [u64; U_LABEL_COEFFS],
+    pub u_quant_i: [u64; U_LABEL_COEFFS],
     pub u_hints: [i8; U_LABEL_COEFFS],
+    /// Exact parity-by-construction quotient `q_0 in [-16, 15]` (`5` binary slices in Stage-A `G`),
+    /// satisfying `z_0 = 2 * q_0 + c_i`.
+    pub q_0: [i64; RING_DIM_256],
     pub z_0: [i64; RING_DIM_256],
     pub z_s: Vec<i64>,
     pub r_e: [i64; N_ZK_ROWS],
@@ -619,10 +584,16 @@ pub struct VerifiedClientExtract {
     pub l2_slack: u64,
     pub p_s: [Fp64Ext2; RING_DIM_256],
     pub p_y: [Fp64Ext2; RING_DIM_256],
-    pub h_u: [Fp64; H_U_COEFFS],
-    pub h_fold: [Fp64; H_FOLD_COEFFS],
+    /// `4` canonical `Fp64` limbs squeezed directly from `FoldTranscript` after absorbing `tail`.
+    pub seed_c_limbs: [Fp64; 4],
+    /// Little-endian `32`-byte encoding of `seed_c_limbs`.
     pub seed_c: [u8; 32],
+    /// Challenge polynomial in `C_255` from `fold255(&seed_c)`.
     pub c_i: [u8; RING_DIM_256],
+    /// `Fold255` complement bit (`0` or `1`).
+    pub c_flip: u8,
+    /// Exact sequential `FoldTranscript` permutation count (`== 80`).
+    pub transcript_perm_count: usize,
 }
 
 pub fn prove_client_proof(
@@ -684,9 +655,7 @@ pub fn prove_client_proof(
     debug_assert_eq!(p_s[0], fold_out.v_final);
     let p_s_rest = p_s[1..].to_vec();
 
-    let mut base_transcript = fold_out.transcript.clone();
-    base_transcript.absorb_fp64(&u1_fp);
-    base_transcript.absorb_ext2_slice(&p_s_rest);
+    let base_transcript = fold_out.transcript.clone();
 
     let t_params = TransportParams::new_tenths(
         M_S_RINGS,
@@ -732,7 +701,7 @@ pub fn prove_client_proof(
             Rq256LimbNtt::dot_short(&pp.fold.a0_ntt[M_S_RINGS..2 * M_S_RINGS], &y_s_ntts),
         ];
 
-        let mut u_labels = [0u64; U_LABEL_COEFFS];
+        let mut u_quant_i = [0u64; U_LABEL_COEFFS];
         for r in 0..N_ZK_RINGS {
             let u1_y0 = u1_scaled[r].mul_by_short_i64(&y_0);
             for j in 0..RING_DIM_256 {
@@ -740,7 +709,7 @@ pub fn prove_client_proof(
                     .sub(u1_y0.coeffs[j])
                     .add(Fp64::from_i64(y_e[r * RING_DIM_256 + j]))
                     .add(pp.delta[r].coeffs[j]);
-                u_labels[r * RING_DIM_256 + j] = quant.q_label(w_val);
+                u_quant_i[r * RING_DIM_256 + j] = quant.q_label(w_val);
             }
         }
 
@@ -751,11 +720,11 @@ pub fn prove_client_proof(
             p_y[j] = g_ys[j] - ps_y0[j];
         }
 
-        let h_u = pp.a_ring.hash_u_labels(&u_labels);
+        let tail = build_challenge_tail(&u1_fp, &p_s_rest, &p_y, &u_quant_i);
         let mut tr_attempt = base_transcript.clone();
-        tr_attempt.absorb_ext2_slice(&p_y);
-        let h_fold = tr_attempt.squeeze_h_fold();
-        let (_seed_c, c_i) = derive_fs_challenge(pub_inputs, &h_u, &h_fold);
+        tr_attempt.absorb_tree_fp64(DOMAIN_TAG_TAIL, &tail);
+        let seed_c_limbs = tr_attempt.squeeze_seed_c_limbs();
+        let (_seed_c, c_i, _c_flip) = derive_c255_from_limbs(&seed_c_limbs);
         let mut c_bool = [false; RING_DIM_256];
         for j in 0..RING_DIM_256 {
             c_bool[j] = c_i[j] != 0;
@@ -767,7 +736,11 @@ pub fn prove_client_proof(
             continue;
         };
 
-        if z_0.iter().any(|&v| v.abs() > B_Z0) || z_s.iter().any(|&v| v.abs() > B_ZS) {
+        // Enforce parity-by-construction quotient q_0 in [-16, 15] (z_0 in [-32, 31]) & |z_s| <= B_ZS
+        let Some(_q_0) = q0_from_z0_and_c(&z_0, &c_i) else {
+            continue;
+        };
+        if z_s.iter().any(|&v| v.abs() > B_ZS) {
             continue;
         }
 
@@ -789,12 +762,12 @@ pub fn prove_client_proof(
                 let x_val = a0_zs[r].coeffs[j]
                     .sub(u1_z0.coeffs[j])
                     .add(pp.delta[r].coeffs[j]);
-                let Some(h) = quant.make_hint(u_labels[idx], x_val) else {
+                let Some(h) = quant.make_hint(u_quant_i[idx], x_val) else {
                     hint_ok = false;
                     break;
                 };
                 hints[idx] = h;
-                let re_val = quant.recover_residual(u_labels[idx], x_val);
+                let re_val = quant.recover_residual(u_quant_i[idx], x_val);
                 if re_val.abs() > B_RE {
                     hint_ok = false;
                     break;
@@ -887,7 +860,7 @@ pub fn verify_client_proof_extract(
     {
         return Err(ClientVerifyError::MalformedBody);
     }
-    let z_0 = unpack_z0(&proof.z_0_packed)?;
+    let z_0 = unpack_z0(&proof.z_0_packed);
     let z_s = decode_zs(proof.flags, &proof.z_s_coded)
         .map_err(|_| ClientVerifyError::MalformedBody)?;
     let u_hints = decode_u_hints(&proof.u_hints)?;
@@ -920,7 +893,7 @@ pub fn verify_client_proof_extract(
     ];
 
     let quant = QuantizerParams::new(QUANT_LABEL_BITS);
-    let mut u_labels = [0u64; U_LABEL_COEFFS];
+    let mut u_quant_i = [0u64; U_LABEL_COEFFS];
     let mut r_e = [0i64; N_ZK_ROWS];
     for r in 0..N_ZK_RINGS {
         let u1_z0 = u1_scaled[r].mul_by_short_i64(&z_0);
@@ -930,7 +903,7 @@ pub fn verify_client_proof_extract(
                 .sub(u1_z0.coeffs[j])
                 .add(pp.delta[r].coeffs[j]);
             let label = quant.use_hint_branchless(x_val, u_hints[idx]);
-            u_labels[idx] = label;
+            u_quant_i[idx] = label;
             let re_val = quant.recover_residual(label, x_val);
             if re_val.abs() > B_RE {
                 return Err(ClientVerifyError::NormBoundExceeded);
@@ -962,31 +935,29 @@ pub fn verify_client_proof_extract(
         p_y[j] = g_zs[j] - ps_z0[j];
     }
 
-    fold_v.transcript.absorb_fp64(&u1_fp);
-    fold_v.transcript.absorb_ext2_slice(&proof.p_s_rest);
-    fold_v.transcript.absorb_ext2_slice(&p_y);
-    let h_fold = fold_v.transcript.squeeze_h_fold();
+    let tail = build_challenge_tail(&u1_fp, &proof.p_s_rest, &p_y, &u_quant_i);
+    fold_v.transcript.absorb_tree_fp64(DOMAIN_TAG_TAIL, &tail);
+    let seed_c_limbs = fold_v.transcript.squeeze_seed_c_limbs();
+    let transcript_perm_count = fold_v.transcript.perm_count();
 
-    let h_u = pp.a_ring.hash_u_labels(&u_labels);
-    let (seed_c, c_i) = derive_fs_challenge(pub_inputs, &h_u, &h_fold);
+    let (seed_c, c_i, c_flip) = derive_c255_from_limbs(&seed_c_limbs);
     if !is_valid_c255(&c_i) {
         return Err(ClientVerifyError::InvalidStage1Hash);
     }
 
-    for j in 0..RING_DIM_256 {
-        let parity = (z_0[j].rem_euclid(2)) as u8;
-        if parity != c_i[j] {
-            return Err(ClientVerifyError::InvalidCommitmentEquation);
-        }
-    }
+    let Some(q_0) = q0_from_z0_and_c(&z_0, &c_i) else {
+        return Err(ClientVerifyError::InvalidCommitmentEquation);
+    };
+    debug_assert_eq!(z0_from_q0_and_c(&q_0, &c_i), z_0);
 
     Ok(VerifiedClientExtract {
         fold_proof,
         u_i: fold_v.u_i,
         u1_fp,
         u0_ints,
-        u_labels,
+        u_quant_i,
         u_hints,
+        q_0,
         z_0,
         z_s,
         r_e,
@@ -994,10 +965,11 @@ pub fn verify_client_proof_extract(
         l2_slack,
         p_s,
         p_y,
-        h_u,
-        h_fold,
+        seed_c_limbs,
         seed_c,
         c_i,
+        c_flip,
+        transcript_perm_count,
     })
 }
 
@@ -1133,11 +1105,21 @@ mod tests {
         let (wit, pub_inputs) = sample_valid_spend(&pp.circuit, 0x33);
         let proof = prove_client_proof(&pp, &pub_inputs, &wit, &[0x44u8; 32]).unwrap();
         let wire = proof.to_bytes().unwrap();
-        assert!(wire.len() < 68_000, "unexpected large proof: {} B", wire.len());
+        assert!(
+            wire.len() <= MAX_CLIENT_PROOF_BYTES,
+            "unexpected large proof: {} B",
+            wire.len()
+        );
         let decoded = ClientPqProof::from_bytes(&wire).unwrap();
         let extract = verify_client_proof_extract(&pp, &pub_inputs, &decoded).unwrap();
         assert_eq!(extract.z_s.len(), M_S_SCALARS);
         assert!(extract.l2_sq <= B2_SQ);
+        assert_eq!(
+            extract.transcript_perm_count,
+            pq_fold::FOLD_TRANSCRIPT_SEQUENTIAL_PERMS
+        );
+        assert_eq!(z0_from_q0_and_c(&extract.q_0, &extract.c_i), extract.z_0);
+        assert_eq!(unpack_q0(&pack_q0(&extract.q_0)), extract.q_0);
 
         // 1. Public input tamper rejected
         let mut bad_pub = pub_inputs;

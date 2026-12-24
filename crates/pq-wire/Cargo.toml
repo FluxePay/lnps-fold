@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Canonical no_std wire types, SHAKE256 FS transcript, Poseidon2-Q64 (t=24), A_ring pre-hash, and DUMMY_NOOP_PUB for Fluxe PQ aggregation"
+description = "Canonical no_std wire types, Poseidon2-Q64 (t=24) 2-level bulk pre-hash, Fold255, and DUMMY_NOOP_PUB for Fluxe PQ aggregation"
 
 [features]
 default = ["std"]

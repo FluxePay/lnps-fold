@@ -2,12 +2,12 @@
 //!
 //! Exports:
 //! - `wasm_protocol_version()` / `protocol_version()`: Canonical wire protocol version.
-//! - `init_matrix_cache(seed_32b)`: Expands public Ajtai matrices (`A_1, A_0, A_ring, delta`)
+//! - `init_matrix_cache(seed_32b)`: Expands public Ajtai matrices (`A_1, A_0, delta`)
 //!   via `SHAKE256` XOF and persists verification fingerprints to `IndexedDB`, keeping the live
 //!   instance in WASM memory.
 //! - `prove_shielded_tx` / `prove_shielded_tx_sync`: Non-blocking Promise API (and synchronous
 //!   worker entrypoint) executing full 2-in-2-out CCS + pure-$R_{p,256}^2$ 2-level fold +
-//!   iterative transport + quantized commitment labels + 4-perm `SHAKE256` FS proof generation.
+//!   iterative transport + quantized commitment labels + unified `Poseidon2-Q64` FS proof generation.
 //! - `verify_shielded_tx` / `verify_shielded_tx_sync`: Full non-stubbed verifier.
 //! - Heap telemetry (`wasm_current_heap_bytes`, `wasm_peak_heap_bytes`, `wasm_linear_memory_bytes`).
 //! - Optional `wasm-threads` feature (`wasm-bindgen-rayon`, `default = []`).
@@ -254,7 +254,7 @@ pub fn init_matrix_cache(seed_32b: &[u8]) -> Promise {
                 let mut fp_hasher = Shake256::new();
                 fp_hasher.update(b"FLUXE-PQ-IDB-FP-V3");
                 fp_hasher.update(&seed);
-                for v in pp.a_ring.a_base.iter().take(64) {
+                for v in pp.fold.a0[0].coeffs.iter().take(64) {
                     fp_hasher.update(&v.to_u64().to_le_bytes());
                 }
                 for v in pp.delta[0].coeffs.iter().take(16) {
@@ -570,7 +570,7 @@ mod tests {
 
         let peak = PEAK_HEAP_BYTES.load(Ordering::Relaxed);
         assert!(
-            bytes.len() < 68_000,
+            bytes.len() <= pq_wire::MAX_CLIENT_PROOF_BYTES,
             "unexpected large proof: {} B",
             bytes.len()
         );

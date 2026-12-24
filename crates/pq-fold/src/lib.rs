@@ -1,10 +1,12 @@
-//! `pq-fold`: Pure-$R_{p,256}^2$ 2-Level Fold over `Poseidon2-Q64` (`t=24, rate=20`).
+//! `pq-fold`: Pure-$R_{p,256}^2$ 2-Level Fold over `Poseidon2-Q64` (`t=24, rate=20, cap=4`)
+//! with 2-level causal parallel bulk pre-hash.
 //!
 //! - Level 1: `K1 = 4` blocks x `128` rings -> `W^{(1)}` (`128` rings = `32,768` scalars).
-//! - Level 2: `K2 = 4` blocks x `32` rings + fresh MLWE error $e_{2,b} \sim D_{\mathbb{Z}^{512}, 16}$
-//!   -> `(s_i, e_i, u_i = A_0 s_i + e_i)` (`32` rings = `8,192` scalars).
-//! - Split `r2_col` (`15` vars) = `(r2_hi [2 vars], r2_lo [13 vars])`.
-//! - `Poseidon2-Q64` transcript (`t=24, rate=20, cap=4, R_F=8, R_P=22, x^5`).
+//! - Level 2: `K2 = 8` blocks x `16` rings + fresh MLWE error $e_{2,b} \sim D_{\mathbb{Z}^{512}, 16}$
+//!   -> `(s_i, e_i, u_i = A_0 s_i + e_i)` (`16` rings = `4,096` scalars).
+//! - Split `r2_col` (`15` vars) = `(r2_hi [3 vars], r2_lo [12 vars])`.
+//! - Causal `Poseidon2-Q64` transcript (`t=24, rate=20, cap=4, R_F=8, R_P=22, x^5`) with 2-level
+//!   parallel bulk pre-hash (`489` L0 leaves, `100` L1 internals, `80` sequential sponge perms).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -19,7 +21,16 @@ use pq_spend_circuit::{
     NOTE_TOTAL_BITS, PRF_INPUT_BITS, SpendCcs, SpendPublicDigests, layout,
 };
 use pq_wire::PublicInputs;
-use pq_wire::poseidon2::{Poseidon2Params, Poseidon2Sponge};
+pub use pq_wire::poseidon2::{
+    DOMAIN_TAG_P1, DOMAIN_TAG_P2, DOMAIN_TAG_T1, DOMAIN_TAG_TAIL, DOMAIN_TAG_U2,
+    FOLD_TRANSCRIPT_SEQUENTIAL_PERMS, PREHASH_P1_L0, PREHASH_P1_L1, PREHASH_P1_L1_SCALARS,
+    PREHASH_P1_SCALARS, PREHASH_P2_L0, PREHASH_P2_L1, PREHASH_P2_L1_SCALARS, PREHASH_P2_SCALARS,
+    PREHASH_T1_L0, PREHASH_T1_L1, PREHASH_T1_L1_SCALARS, PREHASH_T1_SCALARS, PREHASH_TAIL_L0,
+    PREHASH_TAIL_L1, PREHASH_TAIL_L1_SCALARS, PREHASH_TAIL_SCALARS, PREHASH_TOTAL_L0,
+    PREHASH_TOTAL_L1, PREHASH_U2_L0, PREHASH_U2_L1, PREHASH_U2_L1_SCALARS, PREHASH_U2_SCALARS,
+    Poseidon2Params, Poseidon2Sponge, poseidon2_tree_prehash, poseidon2_tree_prehash_levels,
+    poseidon2_tree_prehash_with_params,
+};
 use pq_wire::shake256::Shake256;
 
 pub const RANK: usize = 2;
@@ -29,12 +40,12 @@ pub const K1_BLOCKS: usize = 4;
 pub const M1_RINGS: usize = 128;
 pub const M1_SCALARS: usize = M1_RINGS * RING_DIM_256; // 32,768
 pub const L2_LOG_VARS: usize = 15;
-pub const R2_HI_VARS: usize = 2; // log2(K2_BLOCKS)
-pub const R2_LO_VARS: usize = 13; // log2(M_S_SCALARS)
+pub const R2_HI_VARS: usize = 3; // log2(K2_BLOCKS)
+pub const R2_LO_VARS: usize = 12; // log2(M_S_SCALARS)
 
-pub const K2_BLOCKS: usize = 4;
-pub const M_S_RINGS: usize = 32;
-pub const M_S_SCALARS: usize = M_S_RINGS * RING_DIM_256; // 8,192
+pub const K2_BLOCKS: usize = 8;
+pub const M_S_RINGS: usize = 16;
+pub const M_S_SCALARS: usize = M_S_RINGS * RING_DIM_256; // 4,096
 pub const M_E_SCALARS: usize = RANK * RING_DIM_256; // 512
 
 pub const S64_DIM: usize = 64;
@@ -72,7 +83,7 @@ impl From<CircuitError> for FoldError {
     }
 }
 
-/// Public matrices `A_1` ($R_{p,256}^{2 \times 128}$) and `A_0` ($R_{p,256}^{2 \times 32}$)
+/// Public matrices `A_1` ($R_{p,256}^{2 \times 128}$) and `A_0` ($R_{p,256}^{2 \times 16}$)
 /// with precomputed 32-bit limb NTT caches for fast SIMD commitments.
 #[derive(Clone, Debug)]
 pub struct FoldParams {
@@ -80,7 +91,7 @@ pub struct FoldParams {
     /// Row-major `2 * 128 = 256` `Rq256` rings
     pub a1: Vec<Rq256>,
     pub a1_ntt: Vec<Rq256LimbNtt>,
-    /// Row-major `2 * 32 = 64` `Rq256` rings
+    /// Row-major `2 * 16 = 32` `Rq256` rings
     pub a0: Vec<Rq256>,
     pub a0_ntt: Vec<Rq256LimbNtt>,
     pub poseidon2: Poseidon2Params,
@@ -702,6 +713,23 @@ impl FoldTranscript {
         self.sponge.absorb_ext2_slice(xs);
     }
 
+    /// 2-Level parallel Poseidon2 bulk pre-hash of `data` (`Fp64`) under `domain_tag`,
+    /// then absorb the `4 * L1` Level-1 internal digest scalars into the sequential sponge.
+    pub fn absorb_tree_fp64(&mut self, domain_tag: u64, data: &[Fp64]) {
+        let l1 = poseidon2_tree_prehash_with_params(domain_tag, data, self.sponge.params());
+        self.sponge.absorb_slice(&l1);
+    }
+
+    /// Flatten `Fp64Ext2` slice as `[c0, c1, ...]` and absorb via 2-level parallel bulk pre-hash.
+    pub fn absorb_tree_ext2(&mut self, domain_tag: u64, data: &[Fp64Ext2]) {
+        let mut flat = Vec::with_capacity(data.len() * 2);
+        for x in data {
+            flat.push(x.c0);
+            flat.push(x.c1);
+        }
+        self.absorb_tree_fp64(domain_tag, &flat);
+    }
+
     pub fn squeeze_ext2(&mut self) -> Fp64Ext2 {
         self.sponge.squeeze_ext2()
     }
@@ -723,8 +751,14 @@ impl FoldTranscript {
         out
     }
 
-    pub fn squeeze_h_fold(&mut self) -> [Fp64; 4] {
+    /// Squeeze `4` canonical `Fp64` challenge seed limbs directly from `FoldTranscript`.
+    pub fn squeeze_seed_c_limbs(&mut self) -> [Fp64; 4] {
         self.sponge.squeeze_digest_4()
+    }
+
+    #[inline]
+    pub fn perm_count(&self) -> usize {
+        self.sponge.perm_count
     }
 }
 
@@ -1808,7 +1842,7 @@ pub fn prove_fold(
             t1.extend_from_slice(&rq.coeffs);
         }
     }
-    transcript.absorb_fp64(&t1);
+    transcript.absorb_tree_fp64(DOMAIN_TAG_T1, &t1);
 
     // 2. CCS Row-Sumcheck (17 rounds)
     let r1 = transcript.squeeze_ext2_vec(CCS_LOG_VARS);
@@ -1844,9 +1878,9 @@ pub fn prove_fold(
             p1_coeffs.push(poly[k]);
         }
     }
-    transcript.absorb_ext2_slice(&p1_coeffs);
+    transcript.absorb_tree_ext2(DOMAIN_TAG_P1, &p1_coeffs);
 
-    // 4. Level-1 Fold -> W^{(1)} (128 rings = K2 (4) * M_S_RINGS (32))
+    // 4. Level-1 Fold -> W^{(1)} (128 rings = K2 (8) * M_S_RINGS (16))
     let rhos1 = transcript.squeeze_rho_s64(K1_BLOCKS);
     let w1_slices: [&[i64]; K1_BLOCKS] = [
         &w_i64[0..M1_SCALARS],
@@ -1856,7 +1890,7 @@ pub fn prove_fold(
     ];
     let w1_ints = fold_witness_ints_s64(&rhos1, &w1_slices, M1_RINGS);
 
-    // 5. Level-2 MLWE commitments u_{2,0..3} = A_0 * W^{(1)}_b + e_{2,b} (K2 = 4)
+    // 5. Level-2 MLWE commitments u_{2,0..7} = A_0 * W^{(1)}_b + e_{2,b} (K2 = 8)
     let mut e2_blocks: Vec<Vec<i64>> = Vec::with_capacity(K2_BLOCKS);
     let mut u2 = Vec::with_capacity(K2_BLOCKS * ROWS);
     for b in 0..K2_BLOCKS {
@@ -1872,7 +1906,7 @@ pub fn prove_fold(
         }
         e2_blocks.push(e2_b);
     }
-    transcript.absorb_fp64(&u2);
+    transcript.absorb_tree_fp64(DOMAIN_TAG_U2, &u2);
 
     // 6. Batch Level-1 invariants into Level-2 Dot-Sumcheck (15 rounds)
     let beta1_vec = transcript.squeeze_ext2_vec(8);
@@ -1894,9 +1928,9 @@ pub fn prove_fold(
     let (r2_sc, r2_w_eval, r2_col) =
         prove_dot_sumcheck(q2, w1_ext, L2_LOG_VARS, &mut transcript);
 
-    // Split r2_col = (r2_hi [2 vars], r2_lo [13 vars])
+    // Split r2_col = (r2_hi [3 vars], r2_lo [12 vars])
     let (_r2_hi, r2_lo) = r2_col.split_at(R2_HI_VARS);
-    let eq2_lo = eq_table(r2_lo); // 8,192
+    let eq2_lo = eq_table(r2_lo); // 4,096
     let mut p2_full = [[Fp64Ext2::ZERO; S64_DIM]; K2_BLOCKS];
     for b in 0..K2_BLOCKS {
         let blk = &w1_ints[b * M_S_SCALARS..(b + 1) * M_S_SCALARS];
@@ -1911,7 +1945,7 @@ pub fn prove_fold(
             p2_coeffs.push(poly[k]);
         }
     }
-    transcript.absorb_ext2_slice(&p2_coeffs);
+    transcript.absorb_tree_ext2(DOMAIN_TAG_P2, &p2_coeffs);
 
     // 7. Level-2 Fold -> (s_i, e_i, u_i)
     let rhos2 = transcript.squeeze_rho_s64(K2_BLOCKS);
@@ -1990,7 +2024,7 @@ pub fn verify_fold_skeleton_factored(
             &proof.digests,
         );
 
-        transcript.absorb_fp64(&proof.t1);
+        transcript.absorb_tree_fp64(DOMAIN_TAG_T1, &proof.t1);
 
         let r1 = transcript.squeeze_ext2_vec(CCS_LOG_VARS);
         let eta = transcript.squeeze_ext2();
@@ -2072,7 +2106,7 @@ pub fn verify_fold_skeleton_factored(
         let mut eq1_hi = [Fp64Ext2::ZERO; K1_BLOCKS];
         eq_table_into(r1_hi, &mut eq1_hi);
 
-        transcript.absorb_ext2_slice(&proof.p1_coeffs);
+        transcript.absorb_tree_ext2(DOMAIN_TAG_P1, &proof.p1_coeffs);
         let mut p1_full = [[Fp64Ext2::ZERO; S64_DIM]; K1_BLOCKS];
         let mut pos = 0usize;
         let mut partial = Fp64Ext2::ZERO;
@@ -2095,7 +2129,7 @@ pub fn verify_fold_skeleton_factored(
         let t_star1 = fold_commitments_s64(&rhos1, &proof.t1);
         let p_star1 = fold_polys_s64(&rhos1, &p1_full);
 
-        transcript.absorb_fp64(&proof.u2);
+        transcript.absorb_tree_fp64(DOMAIN_TAG_U2, &proof.u2);
 
         let beta1_vec = transcript.squeeze_ext2_vec(8);
         let beta1: [Fp64Ext2; 8] = beta1_vec.try_into().unwrap();
@@ -2136,7 +2170,7 @@ pub fn verify_fold_skeleton_factored(
         let mut eq2_hi = [Fp64Ext2::ZERO; K2_BLOCKS];
         eq_table_into(r2_hi, &mut eq2_hi);
 
-        transcript.absorb_ext2_slice(&proof.p2_coeffs);
+        transcript.absorb_tree_ext2(DOMAIN_TAG_P2, &proof.p2_coeffs);
         let mut p2_full = [[Fp64Ext2::ZERO; S64_DIM]; K2_BLOCKS];
         let mut pos2 = 0usize;
         let mut partial2 = Fp64Ext2::ZERO;
@@ -2164,9 +2198,9 @@ pub fn verify_fold_skeleton_factored(
         let mut eq2_ring = [Fp64Ext2::ZERO; M_S_RINGS];
         let mut eq2_tg = [Fp64Ext2::ZERO; S64_DIM];
         let mut eq2_u = [Fp64Ext2::ZERO; S64_STEP];
-        eq_table_into(&r2_lo[0..5], &mut eq2_ring);
-        eq_table_into(&r2_lo[5..11], &mut eq2_tg);
-        eq_table_into(&r2_lo[11..13], &mut eq2_u);
+        eq_table_into(&r2_lo[0..4], &mut eq2_ring);
+        eq_table_into(&r2_lo[4..10], &mut eq2_tg);
+        eq_table_into(&r2_lo[10..12], &mut eq2_u);
 
         let delta2_pows = power_basis_64(delta2);
         let mut q_tg = [Fp64Ext2::ZERO; S64_DIM];
@@ -2339,15 +2373,32 @@ mod tests {
         }
         assert_eq!(dot, out.v_final);
 
-        // Verify skeleton
+        // Verify skeleton & exact sequential sponge permutation count before tail
         let ver = verify_fold(&cp, &fp, &pub_inputs, &out.proof).unwrap();
         assert_eq!(ver.u_i, out.u_i);
         assert_eq!(ver.g_final, out.g_final);
         assert_eq!(ver.v_final, out.v_final);
+        assert_eq!(ver.transcript.perm_count(), 75);
+        assert_eq!(out.transcript.perm_count(), 75);
 
-        // Tamper test: modify u2
-        let mut bad = out.proof.clone();
-        bad.u2[0] = bad.u2[0].add(Fp64::ONE);
-        assert!(verify_fold(&cp, &fp, &pub_inputs, &bad).is_err());
+        // Tamper tests across pre-hashed arrays
+        let mut bad_t1 = out.proof.clone();
+        bad_t1.t1[0] = bad_t1.t1[0].add(Fp64::ONE);
+        assert!(verify_fold(&cp, &fp, &pub_inputs, &bad_t1).is_err());
+
+        let mut bad_p1 = out.proof.clone();
+        bad_p1.p1_coeffs[0].c0 = bad_p1.p1_coeffs[0].c0.add(Fp64::ONE);
+        assert!(verify_fold(&cp, &fp, &pub_inputs, &bad_p1).is_err());
+
+        let mut bad_u2 = out.proof.clone();
+        bad_u2.u2[0] = bad_u2.u2[0].add(Fp64::ONE);
+        assert!(verify_fold(&cp, &fp, &pub_inputs, &bad_u2).is_err());
+
+        let mut bad_p2 = out.proof.clone();
+        bad_p2.p2_coeffs[0].c1 = bad_p2.p2_coeffs[0].c1.add(Fp64::ONE);
+        let ver_bad_p2 = verify_fold(&cp, &fp, &pub_inputs, &bad_p2).unwrap();
+        assert_ne!(ver_bad_p2.u_i, out.u_i);
+        assert_ne!(ver_bad_p2.v_final, out.v_final);
+        assert_ne!(ver_bad_p2.g_final, out.g_final);
     }
 }

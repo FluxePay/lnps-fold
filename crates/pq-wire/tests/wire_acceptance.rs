@@ -1,14 +1,20 @@
 //! Black-box acceptance tests for canonical `pq-wire`.
 
-use pq_ring::{Fp64, Fp64Ext2, MODULUS};
+use pq_ring::{Fp64, Fp64Ext2, MODULUS, RING_DIM_256};
+use pq_wire::poseidon2::{
+    DOMAIN_TAG_P1, DOMAIN_TAG_P2, DOMAIN_TAG_T1, DOMAIN_TAG_TAIL, DOMAIN_TAG_U2,
+    FOLD_TRANSCRIPT_SEQUENTIAL_PERMS, PREHASH_TOTAL_L0, PREHASH_TOTAL_L1, poseidon2_tree_prehash,
+};
 use pq_wire::{
-    ARingPrehash, BATCH_SIZE, CLIENT_DIGESTS_BYTES, CLIENT_FIXED_BYTES, CLIENT_P1_COEFFS,
-    CLIENT_P2_COEFFS, CLIENT_PS_REST_COEFFS, CLIENT_R1_COL_ROUNDS, CLIENT_R1_ROW_ROUNDS,
-    CLIENT_R2_ROUNDS, CLIENT_T1_COEFFS, CLIENT_U2_COEFFS, CLIENT_Z0_PACKED_BYTES,
-    CLIENT_ZS_MIN_GR_BYTES, CLIENT_ZS_RAW_BYTES, ClientPqProof, DUMMY_NOOP_PUB, FLAG_ZS_RAW,
-    FS_MSG_BYTES, H_FOLD_COEFFS, K1, K2, M_S_RINGS, M_S_SCALARS,
-    MAX_CLIENT_PROOF_BYTES, PROTOCOL_VERSION, PUBLIC_INPUTS_BYTES, PublicInputs, U_LABEL_COEFFS,
-    WireError, compute_d_pub, decode_zs, derive_fs_challenge, encode_zs, fold255, is_valid_c255,
+    B_RE, B_Z0, B_ZS, B2_SQ, BATCH_SIZE, CLIENT_DIGESTS_BYTES, CLIENT_FIXED_BYTES,
+    CLIENT_P1_COEFFS, CLIENT_P2_COEFFS, CLIENT_PS_REST_COEFFS, CLIENT_Q0_PACKED_BYTES,
+    CLIENT_R1_COL_ROUNDS, CLIENT_R1_ROW_ROUNDS, CLIENT_R2_ROUNDS, CLIENT_T1_COEFFS,
+    CLIENT_U2_COEFFS, CLIENT_Z0_PACKED_BYTES, CLIENT_ZS_MIN_GR_BYTES, CLIENT_ZS_RAW_BYTES,
+    ClientPqProof, DUMMY_NOOP_PUB, FLAG_ZS_RAW, K1, K2, M_S_RINGS, M_S_SCALARS,
+    MAX_CLIENT_PROOF_BYTES, PROTOCOL_VERSION, PUBLIC_INPUTS_BYTES, PublicInputs, Q0_MAX, Q0_MIN,
+    U_LABEL_COEFFS, WireError, build_challenge_tail, compute_d_pub, decode_zs,
+    derive_c255_from_limbs, encode_zs, fold255, is_valid_c255, pack_q0, pack_z0, q0_from_z0_and_c,
+    unpack_q0, unpack_z0, z0_from_q0_and_c,
 };
 
 #[test]
@@ -17,25 +23,62 @@ fn canonical_wire_contract_constants() {
     assert_eq!(BATCH_SIZE, 65_536);
     assert_eq!(PUBLIC_INPUTS_BYTES, 168);
     assert_eq!(K1, 4);
-    assert_eq!(K2, 4);
-    assert_eq!(M_S_RINGS, 32);
-    assert_eq!(M_S_SCALARS, 8_192);
-    assert_eq!(FS_MSG_BYTES, 440);
-    assert_eq!(CLIENT_FIXED_BYTES, 47_700);
-    assert_eq!(CLIENT_ZS_MIN_GR_BYTES, 17_408);
-    assert_eq!(CLIENT_ZS_RAW_BYTES, 19_456);
+    assert_eq!(K2, 8);
+    assert_eq!(M_S_RINGS, 16);
+    assert_eq!(M_S_SCALARS, 4_096);
+    assert_eq!(B_ZS, 250_000);
+    assert_eq!(B_RE, 500_000);
+    assert_eq!(B2_SQ, 25_000_000_000_000);
+    assert_eq!(B_Z0, 32);
+    assert_eq!(Q0_MIN, -16);
+    assert_eq!(Q0_MAX, 15);
+    assert_eq!(CLIENT_U2_COEFFS, 4_096);
+    assert_eq!(CLIENT_P2_COEFFS, 511);
+    assert_eq!(CLIENT_Q0_PACKED_BYTES, 160);
+    assert_eq!(CLIENT_Z0_PACKED_BYTES, 192);
+    assert_eq!(CLIENT_FIXED_BYTES, 68_180);
+    assert_eq!(CLIENT_ZS_MIN_GR_BYTES, 8_704);
+    assert_eq!(CLIENT_ZS_RAW_BYTES, 9_728);
     assert_eq!(MAX_CLIENT_PROOF_BYTES, 81_920);
+    assert_eq!(DOMAIN_TAG_T1, 1);
+    assert_eq!(DOMAIN_TAG_P1, 2);
+    assert_eq!(DOMAIN_TAG_U2, 3);
+    assert_eq!(DOMAIN_TAG_P2, 4);
+    assert_eq!(DOMAIN_TAG_TAIL, 5);
+    assert_eq!(PREHASH_TOTAL_L0, 489);
+    assert_eq!(PREHASH_TOTAL_L1, 100);
+    assert_eq!(FOLD_TRANSCRIPT_SEQUENTIAL_PERMS, 80);
 }
 
 #[test]
 fn wire_fs_d_pub_and_proof_envelope_rejection() {
-    let a_ring = ARingPrehash::from_seed([0x5Au8; 32]);
-    let u_labels = [12345u64; U_LABEL_COEFFS];
-    let h_u = a_ring.hash_u_labels(&u_labels);
-    let h_fold = [Fp64::from_u64(9); H_FOLD_COEFFS];
-    let (seed_c, c_i) = derive_fs_challenge(&DUMMY_NOOP_PUB, &h_u, &h_fold);
+    let limbs = [
+        Fp64::from_u64(11),
+        Fp64::from_u64(22),
+        Fp64::from_u64(33),
+        Fp64::from_u64(44),
+    ];
+    let (seed_c, c_i, flip) = derive_c255_from_limbs(&limbs);
     assert!(is_valid_c255(&c_i));
+    assert!(flip <= 1);
     assert_eq!(fold255(&seed_c), c_i);
+
+    let mut q_0 = [0i64; RING_DIM_256];
+    for j in 0..RING_DIM_256 {
+        q_0[j] = ((j % 32) as i64) + Q0_MIN;
+    }
+    assert_eq!(unpack_q0(&pack_q0(&q_0)), q_0);
+    let z_0 = z0_from_q0_and_c(&q_0, &c_i);
+    assert_eq!(unpack_z0(&pack_z0(&z_0)), z_0);
+    assert_eq!(q0_from_z0_and_c(&z_0, &c_i), Some(q_0));
+
+    let tail = build_challenge_tail(
+        &[Fp64::ONE; 512],
+        &vec![Fp64Ext2::ZERO; CLIENT_PS_REST_COEFFS],
+        &[Fp64Ext2::ZERO; RING_DIM_256],
+        &[12345u64; U_LABEL_COEFFS],
+    );
+    assert_eq!(poseidon2_tree_prehash(DOMAIN_TAG_TAIL, &tail).len(), 84);
 
     let mut alt_pub = DUMMY_NOOP_PUB;
     alt_pub.fee = 42;

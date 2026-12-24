@@ -1,5 +1,6 @@
 //! Adversarial regression probes for canonical `fluxe-pq-client` wire format, Golomb-Rice `k=15`,
-//! 2-level fold, and verifier soundness.
+//! 2-level fold (`K1=4, K2=8, m_s=16`), 2-level parallel `Poseidon2-Q64` bulk pre-hash,
+//! parity-by-construction `z_0 = 2*q_0 + c_i`, and verifier soundness.
 //!
 //! Covers:
 //! 1. Non-canonical `ClientPqProof` headers: non-zero `reserved` bytes (`[0..14]`), unknown flag bits
@@ -7,28 +8,33 @@
 //!    and structural length mismatches.
 //! 2. Adversarial Golomb-Rice `k=15` bitstreams: `-0` encoding, overlong unary quotient (`q > 7`),
 //!    truncated unary run, non-zero padding bits in final unary byte, extra trailing bytes,
-//!    `|z_s[j]| > 250_000` (GR & raw), and exact boundary toggling `FLAG_ZS_RAW` vs GR at `19,456 B`.
+//!    `|z_s[j]| > 250_000` (GR & raw), and exact boundary toggling `FLAG_ZS_RAW` vs GR at `9,728 B`.
 //! 3. Cryptographic verification tamper probes on a real valid `ClientPqProof`
-//!    (`verify_client_proof_extract`) + differential extraction checks against `verify_fold_skeleton`
-//!    and scalar `A_ring` reference.
+//!    (`verify_client_proof_extract`) + differential extraction checks against `verify_fold_skeleton`,
+//!    2-level parallel `Poseidon2-Q64` bulk pre-hash, unified `FoldTranscript` (`80` sequential perms),
+//!    and `z_0 = 2 * q_0 + c_i` parity-by-construction invariants.
 //! 4. Version byte rejection and domain separation checks.
 
-use pq_fold::{K1_BLOCKS, K2_BLOCKS, M_S_SCALARS, verify_fold_skeleton};
+use pq_fold::{
+    DOMAIN_TAG_TAIL, FOLD_TRANSCRIPT_SEQUENTIAL_PERMS, K1_BLOCKS, K2_BLOCKS, M_S_RINGS,
+    M_S_SCALARS, verify_fold_skeleton,
+};
 use pq_lnps_zk::{
-    B_RE, B_Z0, B_ZS, B2_SQ, ClientPublicParams, ClientVerifyError, decode_u_hints, encode_u_hints,
-    pack_z0, prove_client_proof, unpack_z0, verify_client_proof, verify_client_proof_extract,
+    B_RE, B_ZS, B2_SQ, ClientPublicParams, ClientVerifyError, Q0_MAX, Q0_MIN, Z0_MAX, Z0_MIN,
+    build_challenge_tail, decode_u_hints, encode_u_hints, pack_q0, pack_z0, prove_client_proof,
+    q0_from_z0_and_c, unpack_q0, unpack_z0, verify_client_proof, verify_client_proof_extract,
+    z0_from_q0_and_c,
 };
 use pq_ring::{Fp64, Fp64Ext2, MODULUS, RING_DIM_256};
 use pq_spend_circuit::{CircuitParams, MerklePath, NoteWitness, SpendWitness};
 use pq_wire::{
     B_ZS as WIRE_B_ZS, CLIENT_DIGESTS_BYTES, CLIENT_FIXED_BYTES, CLIENT_MAX_HINTS_BYTES,
-    CLIENT_P1_COEFFS, CLIENT_P2_COEFFS, CLIENT_PS_REST_COEFFS, CLIENT_R1_COL_ROUNDS,
-    CLIENT_R1_ROW_ROUNDS, CLIENT_R2_ROUNDS, CLIENT_T1_COEFFS, CLIENT_U2_COEFFS,
-    CLIENT_Z0_PACKED_BYTES, CLIENT_ZS_LO15_BYTES, CLIENT_ZS_MIN_GR_BYTES, CLIENT_ZS_RAW_BYTES,
-    CLIENT_ZS_SIGNS_BYTES, ClientPqProof, DUMMY_NOOP_PUB, FLAG_ZS_RAW, H_U_COEFFS,
-    MAX_CLIENT_PROOF_BYTES, PROTOCOL_VERSION, PublicInputs, U_LABEL_BITS, U_LABEL_CHUNKS,
-    U_LABEL_COEFFS, WireError, compute_d_pub, decode_zs, derive_fs_challenge, encode_zs,
-    encode_zs_raw, is_valid_c255,
+    CLIENT_P1_COEFFS, CLIENT_P2_COEFFS, CLIENT_PS_REST_COEFFS, CLIENT_Q0_PACKED_BYTES,
+    CLIENT_R1_COL_ROUNDS, CLIENT_R1_ROW_ROUNDS, CLIENT_R2_ROUNDS, CLIENT_T1_COEFFS,
+    CLIENT_U2_COEFFS, CLIENT_Z0_PACKED_BYTES, CLIENT_ZS_LO15_BYTES, CLIENT_ZS_MIN_GR_BYTES,
+    CLIENT_ZS_RAW_BYTES, CLIENT_ZS_SIGNS_BYTES, ClientPqProof, DUMMY_NOOP_PUB, FLAG_ZS_RAW,
+    MAX_CLIENT_PROOF_BYTES, PROTOCOL_VERSION, PublicInputs, U_LABEL_COEFFS, WireError,
+    compute_d_pub, decode_zs, derive_c255_from_limbs, encode_zs, encode_zs_raw, is_valid_c255,
 };
 
 fn sample_valid_spend(circuit: &CircuitParams, seed: u8) -> (SpendWitness, PublicInputs) {
@@ -443,8 +449,8 @@ fn adversarial_golomb_rice_k15_and_raw_boundary() {
     assert_eq!(z_coded.len(), CLIENT_ZS_MIN_GR_BYTES);
     assert_eq!(decode_zs(0, &z_coded).unwrap(), zeros);
 
-    // 1. -0 encoding (sign=1, abs=0) at j=0, j=4095, and j=8191
-    for &(byte_idx, bit) in &[(0usize, 0u8), (4095 >> 3, (4095 & 7) as u8), (1023usize, 7u8)] {
+    // 1. -0 encoding (sign=1, abs=0) at j=0, j=2047, and j=4095
+    for &(byte_idx, bit) in &[(0usize, 0u8), (2047 >> 3, (2047 & 7) as u8), (511usize, 7u8)] {
         let mut neg_zero = z_coded.clone();
         neg_zero[byte_idx] |= 1u8 << bit;
         assert_eq!(
@@ -606,7 +612,7 @@ fn adversarial_golomb_rice_k15_and_raw_boundary() {
         );
     }
 
-    // 7. Exact boundary toggling FLAG_ZS_RAW vs GR at 19,456 B
+    // 7. Exact boundary toggling FLAG_ZS_RAW vs GR at 9,728 B
     let make_with_sum_q = |target_sum_q: usize| -> Vec<i64> {
         let mut v = vec![0i64; M_S_SCALARS];
         let mut rem = target_sum_q;
@@ -621,43 +627,45 @@ fn adversarial_golomb_rice_k15_and_raw_boundary() {
         v
     };
 
-    let v_16375 = make_with_sum_q(16_375);
-    let (f_75, c_75) = encode_zs(&v_16375).unwrap();
-    assert_eq!(f_75, 0);
-    assert_eq!(c_75.len(), CLIENT_ZS_RAW_BYTES - 1);
-    assert_eq!(decode_zs(f_75, &c_75).unwrap(), v_16375);
+    // signs (512) + lo15 (7,680) = 8,192 B; GR < 9,728 B requires unary <= 1,535 B = 12,280 bits.
+    // With 4,096 terminating 0-bits, sum_q <= 8,184 stays in GR (9,727 B), sum_q = 8,185 hits RAW (9,728 B).
+    let v_8183 = make_with_sum_q(8_183);
+    let (f_83, c_83) = encode_zs(&v_8183).unwrap();
+    assert_eq!(f_83, 0);
+    assert_eq!(c_83.len(), CLIENT_ZS_RAW_BYTES - 1);
+    assert_eq!(decode_zs(f_83, &c_83).unwrap(), v_8183);
 
-    let v_16376 = make_with_sum_q(16_376);
-    let (f_76, c_76) = encode_zs(&v_16376).unwrap();
-    assert_eq!(f_76, 0);
-    assert_eq!(c_76.len(), CLIENT_ZS_RAW_BYTES - 1);
-    assert_eq!(decode_zs(f_76, &c_76).unwrap(), v_16376);
+    let v_8184 = make_with_sum_q(8_184);
+    let (f_84, c_84) = encode_zs(&v_8184).unwrap();
+    assert_eq!(f_84, 0);
+    assert_eq!(c_84.len(), CLIENT_ZS_RAW_BYTES - 1);
+    assert_eq!(decode_zs(f_84, &c_84).unwrap(), v_8184);
 
-    let v_16377 = make_with_sum_q(16_377);
-    let (f_77, c_77) = encode_zs(&v_16377).unwrap();
-    assert_eq!(f_77, FLAG_ZS_RAW);
-    assert_eq!(c_77.len(), CLIENT_ZS_RAW_BYTES);
-    assert_eq!(decode_zs(f_77, &c_77).unwrap(), v_16377);
+    let v_8185 = make_with_sum_q(8_185);
+    let (f_85, c_85) = encode_zs(&v_8185).unwrap();
+    assert_eq!(f_85, FLAG_ZS_RAW);
+    assert_eq!(c_85.len(), CLIENT_ZS_RAW_BYTES);
+    assert_eq!(decode_zs(f_85, &c_85).unwrap(), v_8185);
 
-    let manual_gr_19456 = manual_encode_gr_unchecked(&v_16377);
-    assert_eq!(manual_gr_19456.len(), CLIENT_ZS_RAW_BYTES);
-    assert_eq!(decode_zs(0, &manual_gr_19456), Err(WireError::InvalidLength));
+    let manual_gr_9728 = manual_encode_gr_unchecked(&v_8185);
+    assert_eq!(manual_gr_9728.len(), CLIENT_ZS_RAW_BYTES);
+    assert_eq!(decode_zs(0, &manual_gr_9728), Err(WireError::InvalidLength));
 
     let mut p_gr_max = minimal_syntactic_proof();
-    p_gr_max.flags = f_76;
-    p_gr_max.z_s_coded = c_76;
+    p_gr_max.flags = f_84;
+    p_gr_max.z_s_coded = c_84;
     let b_gr_max = p_gr_max.to_bytes().unwrap();
     assert_eq!(ClientPqProof::from_bytes(&b_gr_max).unwrap(), p_gr_max);
 
     let mut p_raw_min = minimal_syntactic_proof();
-    p_raw_min.flags = f_77;
-    p_raw_min.z_s_coded = c_77;
+    p_raw_min.flags = f_85;
+    p_raw_min.z_s_coded = c_85;
     let b_raw_min = p_raw_min.to_bytes().unwrap();
     assert_eq!(ClientPqProof::from_bytes(&b_raw_min).unwrap(), p_raw_min);
 
     let mut p_gr_illegal = minimal_syntactic_proof();
     p_gr_illegal.flags = 0;
-    p_gr_illegal.z_s_coded = manual_gr_19456;
+    p_gr_illegal.z_s_coded = manual_gr_9728;
     assert_eq!(p_gr_illegal.to_bytes(), Err(WireError::InvalidLength));
 }
 
@@ -718,30 +726,41 @@ fn cryptographic_tamper_probes_and_extract_invariants() {
         assert_eq!(naive_g_zs[j] - naive_ps_z0[j], extract.p_y[j]);
     }
 
-    // 0c. Naive reference A_ring * bits(u_labels) == extract.h_u
-    for r in 0..H_U_COEFFS {
-        let mut expected = Fp64::ZERO;
-        for ring_idx in 0..2 {
-            for bit_plane in 0..U_LABEL_BITS {
-                let s = ring_idx * U_LABEL_BITS + bit_plane;
-                for t in 0..RING_DIM_256 {
-                    let bit = (extract.u_labels[ring_idx * RING_DIM_256 + t] >> bit_plane) & 1;
-                    if bit != 0 {
-                        let idx = ((r * U_LABEL_CHUNKS + s) * RING_DIM_256 + t)
-                            % pp.a_ring.a_base.len();
-                        expected = expected.add(pp.a_ring.a_base[idx]);
-                    }
-                }
-            }
-        }
-        assert_eq!(extract.h_u[r], expected);
-    }
+    // 0c. Independent FoldTranscript + 2-level Poseidon2 tail pre-hash replay matches extract
+    let mut replay_tr = fold_full.transcript.clone();
+    assert_eq!(replay_tr.perm_count(), 75);
+    let tail_chk = build_challenge_tail(
+        &extract.u1_fp,
+        &decoded.p_s_rest,
+        &extract.p_y,
+        &extract.u_quant_i,
+    );
+    replay_tr.absorb_tree_fp64(DOMAIN_TAG_TAIL, &tail_chk);
+    let limbs_chk = replay_tr.squeeze_seed_c_limbs();
+    assert_eq!(replay_tr.perm_count(), FOLD_TRANSCRIPT_SEQUENTIAL_PERMS);
+    assert_eq!(extract.transcript_perm_count, FOLD_TRANSCRIPT_SEQUENTIAL_PERMS);
+    assert_eq!(limbs_chk, extract.seed_c_limbs);
 
-    // 0d. FS challenge & norm accounting
-    let (seed_c_chk, c_i_chk) = derive_fs_challenge(&pub_inputs, &extract.h_u, &extract.h_fold);
+    // 0d. Unified Poseidon2 FS challenge, parity-by-construction q_0, & norm accounting
+    let (seed_c_chk, c_i_chk, flip_chk) = derive_c255_from_limbs(&extract.seed_c_limbs);
     assert_eq!(seed_c_chk, extract.seed_c);
     assert_eq!(c_i_chk, extract.c_i);
+    assert_eq!(flip_chk, extract.c_flip);
     assert!(is_valid_c255(&extract.c_i));
+    for j in 0..RING_DIM_256 {
+        assert!((Q0_MIN..=Q0_MAX).contains(&extract.q_0[j]));
+        assert!((Z0_MIN..=Z0_MAX).contains(&extract.z_0[j]));
+        assert_eq!(extract.z_0[j], 2 * extract.q_0[j] + (extract.c_i[j] as i64));
+    }
+    assert_eq!(z0_from_q0_and_c(&extract.q_0, &extract.c_i), extract.z_0);
+    assert_eq!(
+        q0_from_z0_and_c(&extract.z_0, &extract.c_i),
+        Some(extract.q_0)
+    );
+    let q0_packed = pack_q0(&extract.q_0);
+    assert_eq!(q0_packed.len(), CLIENT_Q0_PACKED_BYTES);
+    assert_eq!(unpack_q0(&q0_packed), extract.q_0);
+
     let mut calc_l2 = 0u128;
     for &v in &extract.z_s {
         assert!(v.abs() <= B_ZS);
@@ -826,10 +845,10 @@ fn cryptographic_tamper_probes_and_extract_invariants() {
         assert!(verify_client_proof_extract(&pp, &pub_inputs, &p).is_err());
     }
 
-    // 6. Mutate z_0
+    // 6. Mutate z_0 (parity flip, even q_0 shift, and extreme corner flips)
     {
-        let mut z0_flip = unpack_z0(&decoded.z_0_packed).unwrap();
-        z0_flip[0] = if z0_flip[0] < B_Z0 {
+        let mut z0_flip = unpack_z0(&decoded.z_0_packed);
+        z0_flip[0] = if z0_flip[0] < Z0_MAX {
             z0_flip[0] + 1
         } else {
             z0_flip[0] - 1
@@ -838,8 +857,8 @@ fn cryptographic_tamper_probes_and_extract_invariants() {
         p.z_0_packed = pack_z0(&z0_flip);
         assert!(verify_client_proof_extract(&pp, &pub_inputs, &p).is_err());
 
-        let mut z0_even_shift = unpack_z0(&decoded.z_0_packed).unwrap();
-        z0_even_shift[0] = if z0_even_shift[0] + 2 <= B_Z0 {
+        let mut z0_even_shift = unpack_z0(&decoded.z_0_packed);
+        z0_even_shift[0] = if z0_even_shift[0] + 2 <= Z0_MAX {
             z0_even_shift[0] + 2
         } else {
             z0_even_shift[0] - 2
@@ -848,18 +867,12 @@ fn cryptographic_tamper_probes_and_extract_invariants() {
         p2.z_0_packed = pack_z0(&z0_even_shift);
         assert!(verify_client_proof_extract(&pp, &pub_inputs, &p2).is_err());
 
-        let mut p_oob0 = decoded.clone();
-        p_oob0.z_0_packed[0] |= 0x3F;
-        assert_eq!(
-            verify_client_proof_extract(&pp, &pub_inputs, &p_oob0).unwrap_err(),
-            ClientVerifyError::NormBoundExceeded
-        );
-        let mut p_oob_last = decoded.clone();
-        p_oob_last.z_0_packed[CLIENT_Z0_PACKED_BYTES - 1] |= 0xFC;
-        assert_eq!(
-            verify_client_proof_extract(&pp, &pub_inputs, &p_oob_last).unwrap_err(),
-            ClientVerifyError::NormBoundExceeded
-        );
+        let mut p_corner0 = decoded.clone();
+        p_corner0.z_0_packed[0] ^= 0x3F;
+        assert!(verify_client_proof_extract(&pp, &pub_inputs, &p_corner0).is_err());
+        let mut p_corner_last = decoded.clone();
+        p_corner_last.z_0_packed[CLIENT_Z0_PACKED_BYTES - 1] ^= 0xFC;
+        assert!(verify_client_proof_extract(&pp, &pub_inputs, &p_corner_last).is_err());
     }
 
     // 7. Mutate u_hints
@@ -998,9 +1011,71 @@ fn cryptographic_tamper_probes_and_extract_invariants() {
     }
 
     assert_eq!(K1_BLOCKS, 4);
-    assert_eq!(K2_BLOCKS, 4);
+    assert_eq!(K2_BLOCKS, 8);
+    assert_eq!(M_S_RINGS, 16);
+    assert_eq!(M_S_SCALARS, 4_096);
     assert_ne!(
         compute_d_pub(&[pub_inputs]),
         compute_d_pub(&[DUMMY_NOOP_PUB])
     );
+}
+
+#[test]
+fn multi_seed_proof_size_norms_and_transcript_budget() {
+    let pp = ClientPublicParams::from_seed([0x3Cu8; 32]);
+    let mut min_wire = usize::MAX;
+    let mut max_wire = 0usize;
+    let mut sum_wire = 0usize;
+    let mut sum_zs = 0usize;
+    let mut sum_hints = 0usize;
+    let mut max_l2_sq = 0u128;
+    let mut min_l2_sq = u128::MAX;
+    let mut max_q0_abs = 0i64;
+    let mut raw_fallbacks = 0usize;
+
+    const N_SEEDS: usize = 16;
+    for s in 0..N_SEEDS {
+        let seed_b = (s as u8).wrapping_mul(17).wrapping_add(1);
+        let (wit, pub_inputs) = sample_valid_spend(&pp.circuit, seed_b);
+        let proof = prove_client_proof(&pp, &pub_inputs, &wit, &[seed_b ^ 0xA5; 32]).unwrap();
+        let wire = proof.to_bytes().unwrap();
+        assert!(wire.len() <= MAX_CLIENT_PROOF_BYTES);
+        let decoded = ClientPqProof::from_bytes(&wire).unwrap();
+        let ext = verify_client_proof_extract(&pp, &pub_inputs, &decoded).unwrap();
+
+        assert_eq!(ext.transcript_perm_count, FOLD_TRANSCRIPT_SEQUENTIAL_PERMS);
+        assert_eq!(ext.z_s.len(), M_S_SCALARS);
+        assert!(ext.l2_sq <= B2_SQ);
+        assert_eq!(z0_from_q0_and_c(&ext.q_0, &ext.c_i), ext.z_0);
+        for &q in &ext.q_0 {
+            assert!((Q0_MIN..=Q0_MAX).contains(&q));
+            max_q0_abs = max_q0_abs.max(q.abs());
+        }
+
+        if proof.flags == FLAG_ZS_RAW {
+            raw_fallbacks += 1;
+        }
+        min_wire = min_wire.min(wire.len());
+        max_wire = max_wire.max(wire.len());
+        sum_wire += wire.len();
+        sum_zs += proof.z_s_coded.len();
+        sum_hints += proof.u_hints.len();
+        max_l2_sq = max_l2_sq.max(ext.l2_sq);
+        min_l2_sq = min_l2_sq.min(ext.l2_sq);
+    }
+
+    let avg_wire = sum_wire as f64 / N_SEEDS as f64;
+    let avg_zs = sum_zs as f64 / N_SEEDS as f64;
+    let avg_hints = sum_hints as f64 / N_SEEDS as f64;
+    println!(
+        "Wave-B ClientPqProof ({N_SEEDS} seeds): fixed={CLIENT_FIXED_BYTES} B, \
+         wire min={min_wire} B avg={avg_wire:.1} B ({:.2} KiB) max={max_wire} B (ceiling={MAX_CLIENT_PROOF_BYTES} B), \
+         avg_zs={avg_zs:.1} B (raw_fallbacks={raw_fallbacks}), avg_hints={avg_hints:.1} B, \
+         l2_sq=[{min_l2_sq}, {max_l2_sq}] / {B2_SQ}, max|q_0|={max_q0_abs}, \
+         seq_perms={FOLD_TRANSCRIPT_SEQUENTIAL_PERMS}, L0={}, L1={}",
+        avg_wire / 1024.0,
+        pq_fold::PREHASH_TOTAL_L0,
+        pq_fold::PREHASH_TOTAL_L1,
+    );
+    assert_eq!(raw_fallbacks, 0);
 }
