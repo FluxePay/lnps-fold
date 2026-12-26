@@ -2,11 +2,11 @@
 //!
 //! Parameters:
 //! - State width $t = 24$ (`rate = 20`, `capacity = 4` = 256 bits -> 128-bit PQ collision resistance)
-//! - S-box: $x \mapsto x^5$ (bijection since $\gcd(p - 1, 5) = 1$)
-//! - Rounds: $R_F = 8$ external full rounds (`4` front + `4` back), $R_P = 22$ internal partial rounds
+//! - S-box: $x \mapsto x^3$ (bijection since $\gcd(p - 1, 3) = 1$)
+//! - Rounds: $R_F = 8$ external full rounds (`4` front + `4` back), $R_P = 42$ internal partial rounds
 //! - External MDS $M_E = (I + J_6)(I_6 \otimes M_4)$ on 24 lanes
 //! - Internal $M_I$: $x_j \mapsto d_j x_j + \sum_{k=0}^{23} x_k$
-//! - Round constants (`214` canonical `Fp64`) and internal diagonal (`24` canonical `Fp64`) derived via `SHAKE256`.
+//! - Round constants (`234` canonical `Fp64`) and internal diagonal (`24` canonical `Fp64`) derived via `SHAKE256`.
 
 use alloc::vec::Vec;
 use lnps_ring::{Fp64, Fp64Ext2};
@@ -18,11 +18,11 @@ pub const POSEIDON2_WIDTH: usize = POSEIDON2_T;
 pub const POSEIDON2_RATE: usize = 20;
 pub const POSEIDON2_CAP: usize = 4;
 pub const POSEIDON2_RF_HALF: usize = 4;
-pub const POSEIDON2_RP: usize = 22;
-pub const POSEIDON2_NUM_RC: usize = 2 * POSEIDON2_RF_HALF * POSEIDON2_T + POSEIDON2_RP; // 214
+pub const POSEIDON2_RP: usize = 42;
+pub const POSEIDON2_NUM_RC: usize = 2 * POSEIDON2_RF_HALF * POSEIDON2_T + POSEIDON2_RP; // 234
 
-pub const DOMAIN_POSEIDON2_DIAG: &[u8] = b"LNPS-P2-T24-DIAG";
-pub const DOMAIN_POSEIDON2_RC: &[u8] = b"LNPS-P2-T24-RC";
+pub const DOMAIN_POSEIDON2_DIAG: &[u8] = b"LNPS-P2-T24-X3-DIAG";
+pub const DOMAIN_POSEIDON2_RC: &[u8] = b"LNPS-P2-T24-X3-RC";
 
 // Canonical 2-level parallel Poseidon2-Q64 bulk pre-hash domain tags & exact schedule counts
 // (shared bit-for-bit with Akita batch aggregator FoldSpongeSchedule).
@@ -132,10 +132,9 @@ pub fn poseidon2_params() -> Poseidon2Params {
 }
 
 #[inline(always)]
-fn sbox5(x: Fp64) -> Fp64 {
+fn sbox3(x: Fp64) -> Fp64 {
     let x2 = x.mul(x);
-    let x4 = x2.mul(x2);
-    x4.mul(x)
+    x2.mul(x)
 }
 
 /// Apply standard Poseidon2 4x4 MDS matrix `circ(2, 3, 1, 1)` to a 4-lane block:
@@ -190,27 +189,27 @@ pub fn apply_internal_mds(state: &mut [Fp64; POSEIDON2_T], diag: &[Fp64; POSEIDO
     }
 }
 
-/// In-place `Poseidon2-Q64` permutation (`t=24, R_F=8, R_P=22, x^5`).
+/// In-place `Poseidon2-Q64` permutation (`t=24, R_F=8, R_P=42, x^3`).
 pub fn poseidon2_permute(state: &mut [Fp64; POSEIDON2_T], params: &Poseidon2Params) {
     apply_external_mds(state);
 
     for r in 0..POSEIDON2_RF_HALF {
         let rc = &params.rc_front[r];
         for j in 0..POSEIDON2_T {
-            state[j] = sbox5(state[j].add(rc[j]));
+            state[j] = sbox3(state[j].add(rc[j]));
         }
         apply_external_mds(state);
     }
 
     for r in 0..POSEIDON2_RP {
-        state[0] = sbox5(state[0].add(params.rc_partial[r]));
+        state[0] = sbox3(state[0].add(params.rc_partial[r]));
         apply_internal_mds(state, &params.diag);
     }
 
     for r in 0..POSEIDON2_RF_HALF {
         let rc = &params.rc_back[r];
         for j in 0..POSEIDON2_T {
-            state[j] = sbox5(state[j].add(rc[j]));
+            state[j] = sbox3(state[j].add(rc[j]));
         }
         apply_external_mds(state);
     }
@@ -428,16 +427,22 @@ mod tests {
     #[test]
     fn poseidon2_t24_mi_invertible_symmetric_and_determinism() {
         let params = poseidon2_params();
-        // 1. d_j != 0 and pairwise distinct
+        // 1. d_j != 0, d_j + 1 != 0, and pairwise distinct
         for i in 0..POSEIDON2_T {
             assert_ne!(params.diag[i], Fp64::ZERO);
+            assert_ne!(params.diag[i].add(Fp64::ONE), Fp64::ZERO);
             for j in (i + 1)..POSEIDON2_T {
                 assert_ne!(params.diag[i], params.diag[j]);
             }
         }
 
-        // Verify x -> x^5 is a bijection on F_p: gcd(p - 1, 5) == 1
-        assert_eq!((lnps_ring::MODULUS - 1) % 5, 1);
+        // Verify x -> x^3 is a bijection on F_p: gcd(p - 1, 3) == 1
+        assert_eq!((lnps_ring::MODULUS - 1) % 3, 1);
+        let d_inv = ((2u128 * (lnps_ring::MODULUS as u128 - 1) + 1) / 3) as u64;
+        for sample in [0u64, 1, 2, 7, 123456789, lnps_ring::MODULUS - 1] {
+            let x = Fp64::from_canonical_u64(sample);
+            assert_eq!(sbox3(x).pow(d_inv), x);
+        }
 
         // 2. 1 + sum_{j=0}^{23} d_j^{-1} != 0 mod p (Sherman-Morrison invertibility of diag(d) + J)
         let mut inv_sum = Fp64::ONE;
@@ -477,8 +482,8 @@ mod tests {
         }
 
         // 5. Verify sponge absorb/squeeze determinism across multiple rate-20 blocks
-        let mut sp1 = Poseidon2Sponge::new(b"LNPS-P2-T24");
-        let mut sp2 = Poseidon2Sponge::new(b"LNPS-P2-T24");
+        let mut sp1 = Poseidon2Sponge::new(b"LNPS-P2-T24-X3");
+        let mut sp2 = Poseidon2Sponge::new(b"LNPS-P2-T24-X3");
         for i in 0..45u64 {
             sp1.absorb(Fp64::from_u64(i * 19 + 5));
             sp2.absorb(Fp64::from_u64(i * 19 + 5));

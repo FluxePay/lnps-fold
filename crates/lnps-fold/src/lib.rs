@@ -5,7 +5,7 @@
 //! - Level 2: `K2 = 8` blocks x `16` rings + fresh MLWE error $e_{2,b} \sim D_{\mathbb{Z}^{512}, 16}$
 //!   -> `(s_i, e_i, u_i = A_0 s_i + e_i)` (`16` rings = `4,096` scalars).
 //! - Split `r2_col` (`15` vars) = `(r2_hi [3 vars], r2_lo [12 vars])`.
-//! - Causal `Poseidon2-Q64` transcript (`t=24, rate=20, cap=4, R_F=8, R_P=22, x^5`) with 2-level
+//! - Causal `Poseidon2-Q64` transcript (`t=24, rate=20, cap=4, R_F=8, R_P=42, x^3`) with 2-level
 //!   parallel bulk pre-hash (`489` L0 leaves, `100` L1 internals, `80` sequential sponge perms).
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -64,7 +64,7 @@ pub const B_E_L2_SQ: u128 = 12_000u128 * 12_000u128;
 
 pub const DOMAIN_A1: &[u8] = b"LNPS-FOLD-A1";
 pub const DOMAIN_A0: &[u8] = b"LNPS-FOLD-A0";
-pub const DOMAIN_FOLD: &[u8] = b"LNPS-P2-T24";
+pub const DOMAIN_FOLD: &[u8] = b"LNPS-P2-T24-X3";
 pub const DOMAIN_E2: &[u8] = b"LNPS-FOLD-E2-MLWE";
 
 pub const SPEND_CCS_NUM_EXPLICIT: usize = 1297;
