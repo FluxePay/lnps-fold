@@ -9,6 +9,11 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod fp64;
 pub mod fp64ext2;
 pub mod ntt256;

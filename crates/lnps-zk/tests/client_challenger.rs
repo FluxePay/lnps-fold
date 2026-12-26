@@ -15,6 +15,11 @@
 //!    and `z_0 = 2 * q_0 + c_i` parity-by-construction invariants.
 //! 4. Version byte rejection and domain separation checks.
 
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use lnps_fold::{
     DOMAIN_TAG_TAIL, FOLD_TRANSCRIPT_SEQUENTIAL_PERMS, K1_BLOCKS, K2_BLOCKS, M_S_RINGS,
     M_S_SCALARS, verify_fold_skeleton,

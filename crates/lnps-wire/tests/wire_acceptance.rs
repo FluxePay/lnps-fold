@@ -1,5 +1,10 @@
 //! Black-box acceptance tests for canonical `lnps-wire`.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use lnps_ring::{Fp64, Fp64Ext2, MODULUS, RING_DIM_256};
 use lnps_wire::poseidon2::{
     DOMAIN_TAG_P1, DOMAIN_TAG_P2, DOMAIN_TAG_T1, DOMAIN_TAG_TAIL, DOMAIN_TAG_U2,

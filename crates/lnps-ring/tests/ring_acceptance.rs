@@ -1,5 +1,10 @@
 //! Black-box acceptance tests for `lnps-ring` (`Fp64`, `Fp64Ext2`, and `Rq256`).
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use lnps_ring::{
     Fp64, Fp64Ext2, I_ROOT, MODULUS, RING_DIM_256, Rq256, SINGLE_PASS_256_LINF_THRESHOLD,
 };

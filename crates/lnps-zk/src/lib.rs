@@ -11,6 +11,11 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+
+#[cfg(all(any(feature = "mimalloc", test), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 extern crate alloc;
 
 pub mod quantize;

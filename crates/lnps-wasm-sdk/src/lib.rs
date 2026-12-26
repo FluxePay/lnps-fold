@@ -17,7 +17,11 @@ use lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof};
 use lnps_spend_circuit::SpendWitness;
 use lnps_wire::shake256::Shake256;
 use lnps_wire::{ClientPqProof, PROTOCOL_VERSION, PUBLIC_INPUTS_BYTES, PublicInputs};
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+#[cfg(target_arch = "wasm32")]
+static INNER_ALLOC: std::alloc::System = std::alloc::System;
+#[cfg(not(target_arch = "wasm32"))]
+static INNER_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +41,7 @@ static PEAK_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for TrackingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
+        let ptr = unsafe { INNER_ALLOC.alloc(layout) };
         if !ptr.is_null() {
             let cur = CUR_HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             let mut peak = PEAK_HEAP_BYTES.load(Ordering::Relaxed);
@@ -57,12 +61,12 @@ unsafe impl GlobalAlloc for TrackingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { INNER_ALLOC.dealloc(ptr, layout) };
         CUR_HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        let new_ptr = unsafe { INNER_ALLOC.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
             if new_size >= layout.size() {
                 let delta = new_size - layout.size();

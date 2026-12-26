@@ -12,6 +12,11 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 extern crate alloc;
 
 use alloc::vec;

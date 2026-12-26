@@ -8,6 +8,7 @@ description = "Constant-time bimodal/unimodal LNPS discrete Gaussian ZK proof an
 
 [features]
 default = ["std"]
+mimalloc = ["std", "dep:mimalloc"]
 std = ["lnps-ring/std", "lnps-wire/std", "lnps-spend-circuit/std", "lnps-fold/std", "serde/std"]
 pure-hash = [
     "blake3/pure",
@@ -30,3 +31,9 @@ zeroize = { version = "1.8", default-features = false, features = ["derive"] }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+mimalloc = { workspace = true }

@@ -63,3 +63,6 @@ wasm-opt = [
     "--enable-sign-ext",
     "--enable-nontrapping-float-to-int",
 ]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { workspace = true }
