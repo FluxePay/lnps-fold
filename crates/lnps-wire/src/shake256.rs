@@ -34,56 +34,145 @@ const RC: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
-const RHO_ROT: [u32; 24] = [
-    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
-];
+macro_rules! keccak_half_round {
+    ($s:ident, $t:ident, $rc:expr) => {{
+        let c0 = $s[0] ^ $s[5] ^ $s[10] ^ $s[15] ^ $s[20];
+        let c1 = $s[1] ^ $s[6] ^ $s[11] ^ $s[16] ^ $s[21];
+        let c2 = $s[2] ^ $s[7] ^ $s[12] ^ $s[17] ^ $s[22];
+        let c3 = $s[3] ^ $s[8] ^ $s[13] ^ $s[18] ^ $s[23];
+        let c4 = $s[4] ^ $s[9] ^ $s[14] ^ $s[19] ^ $s[24];
 
-const PI_LANE: [usize; 24] = [
-    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
-];
+        let d0 = c4 ^ c1.rotate_left(1);
+        let d1 = c0 ^ c2.rotate_left(1);
+        let d2 = c1 ^ c3.rotate_left(1);
+        let d3 = c2 ^ c4.rotate_left(1);
+        let d4 = c3 ^ c0.rotate_left(1);
+
+        {
+            let b0 = $s[0] ^ d0;
+            let b1 = ($s[6] ^ d1).rotate_left(44);
+            let b2 = ($s[12] ^ d2).rotate_left(43);
+            let b3 = ($s[18] ^ d3).rotate_left(21);
+            let b4 = ($s[24] ^ d4).rotate_left(14);
+            $t[0] = b0 ^ (!b1 & b2) ^ $rc;
+            $t[1] = b1 ^ (!b2 & b3);
+            $t[2] = b2 ^ (!b3 & b4);
+            $t[3] = b3 ^ (!b4 & b0);
+            $t[4] = b4 ^ (!b0 & b1);
+        }
+        {
+            let b0 = ($s[3] ^ d3).rotate_left(28);
+            let b1 = ($s[9] ^ d4).rotate_left(20);
+            let b2 = ($s[10] ^ d0).rotate_left(3);
+            let b3 = ($s[16] ^ d1).rotate_left(45);
+            let b4 = ($s[22] ^ d2).rotate_left(61);
+            $t[5] = b0 ^ (!b1 & b2);
+            $t[6] = b1 ^ (!b2 & b3);
+            $t[7] = b2 ^ (!b3 & b4);
+            $t[8] = b3 ^ (!b4 & b0);
+            $t[9] = b4 ^ (!b0 & b1);
+        }
+        {
+            let b0 = ($s[1] ^ d1).rotate_left(1);
+            let b1 = ($s[7] ^ d2).rotate_left(6);
+            let b2 = ($s[13] ^ d3).rotate_left(25);
+            let b3 = ($s[19] ^ d4).rotate_left(8);
+            let b4 = ($s[20] ^ d0).rotate_left(18);
+            $t[10] = b0 ^ (!b1 & b2);
+            $t[11] = b1 ^ (!b2 & b3);
+            $t[12] = b2 ^ (!b3 & b4);
+            $t[13] = b3 ^ (!b4 & b0);
+            $t[14] = b4 ^ (!b0 & b1);
+        }
+        {
+            let b0 = ($s[4] ^ d4).rotate_left(27);
+            let b1 = ($s[5] ^ d0).rotate_left(36);
+            let b2 = ($s[11] ^ d1).rotate_left(10);
+            let b3 = ($s[17] ^ d2).rotate_left(15);
+            let b4 = ($s[23] ^ d3).rotate_left(56);
+            $t[15] = b0 ^ (!b1 & b2);
+            $t[16] = b1 ^ (!b2 & b3);
+            $t[17] = b2 ^ (!b3 & b4);
+            $t[18] = b3 ^ (!b4 & b0);
+            $t[19] = b4 ^ (!b0 & b1);
+        }
+        {
+            let b0 = ($s[2] ^ d2).rotate_left(62);
+            let b1 = ($s[8] ^ d3).rotate_left(55);
+            let b2 = ($s[14] ^ d4).rotate_left(39);
+            let b3 = ($s[15] ^ d0).rotate_left(41);
+            let b4 = ($s[21] ^ d1).rotate_left(2);
+            $t[20] = b0 ^ (!b1 & b2);
+            $t[21] = b1 ^ (!b2 & b3);
+            $t[22] = b2 ^ (!b3 & b4);
+            $t[23] = b3 ^ (!b4 & b0);
+            $t[24] = b4 ^ (!b0 & b1);
+        }
+    }};
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "std", all(target_feature = "bmi1", target_feature = "bmi2"))
+))]
+#[target_feature(enable = "bmi1,bmi2")]
+unsafe fn keccak_f1600_bmi(state: &mut [u64; KECCAK_STATE_LANES]) {
+    let mut a = *state;
+    let mut b = [0u64; KECCAK_STATE_LANES];
+    let mut i = 0;
+    while i < 24 {
+        keccak_half_round!(a, b, RC[i]);
+        keccak_half_round!(b, a, RC[i + 1]);
+        i += 2;
+    }
+    *state = a;
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi1", target_feature = "bmi2")))]
+#[inline]
+fn keccak_f1600_portable(state: &mut [u64; KECCAK_STATE_LANES]) {
+    let mut a = *state;
+    let mut b = [0u64; KECCAK_STATE_LANES];
+    let mut i = 0;
+    while i < 24 {
+        keccak_half_round!(a, b, RC[i]);
+        keccak_half_round!(b, a, RC[i + 1]);
+        i += 2;
+    }
+    *state = a;
+}
 
 /// Standard 24-round `Keccak-f[1600]` permutation in-place.
 #[inline]
 pub fn keccak_f1600(state: &mut [u64; KECCAK_STATE_LANES]) {
-    for &rc in &RC {
-        // Theta
-        let mut c = [0u64; 5];
-        for x in 0..5 {
-            c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi1", target_feature = "bmi2"))]
+    {
+        // SAFETY: compile-time target features guarantee BMI1 and BMI2 support.
+        unsafe {
+            keccak_f1600_bmi(state);
         }
-        for x in 0..5 {
-            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
-            for y in 0..5 {
-                state[x + 5 * y] ^= d;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        feature = "std",
+        not(all(target_feature = "bmi1", target_feature = "bmi2"))
+    ))]
+    {
+        if std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") {
+            // SAFETY: runtime CPUID check confirmed BMI1 and BMI2 support.
+            unsafe {
+                keccak_f1600_bmi(state);
             }
+            return;
         }
-
-        // Rho + Pi
-        let mut current = state[1];
-        for i in 0..24 {
-            let dest = PI_LANE[i];
-            let temp = state[dest];
-            state[dest] = current.rotate_left(RHO_ROT[i]);
-            current = temp;
-        }
-
-        // Chi
-        for y in 0..5 {
-            let base = 5 * y;
-            let t = [
-                state[base],
-                state[base + 1],
-                state[base + 2],
-                state[base + 3],
-                state[base + 4],
-            ];
-            for x in 0..5 {
-                state[base + x] = t[x] ^ ((!t[(x + 1) % 5]) & t[(x + 2) % 5]);
-            }
-        }
-
-        // Iota
-        state[0] ^= rc;
+        keccak_f1600_portable(state);
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        any(feature = "std", all(target_feature = "bmi1", target_feature = "bmi2"))
+    )))]
+    {
+        keccak_f1600_portable(state);
     }
 }
 
@@ -111,28 +200,34 @@ impl Shake256 {
         }
     }
 
-    #[inline]
-    fn xor_block_and_permute(&mut self) {
+    #[inline(always)]
+    fn absorb_full_block(&mut self, block: &[u8; SHAKE256_RATE]) {
         for i in 0..(SHAKE256_RATE / 8) {
             let off = i * 8;
             let lane = u64::from_le_bytes([
-                self.buf[off],
-                self.buf[off + 1],
-                self.buf[off + 2],
-                self.buf[off + 3],
-                self.buf[off + 4],
-                self.buf[off + 5],
-                self.buf[off + 6],
-                self.buf[off + 7],
+                block[off],
+                block[off + 1],
+                block[off + 2],
+                block[off + 3],
+                block[off + 4],
+                block[off + 5],
+                block[off + 6],
+                block[off + 7],
             ]);
             self.state[i] ^= lane;
         }
         keccak_f1600(&mut self.state);
+    }
+
+    #[inline]
+    fn xor_block_and_permute(&mut self) {
+        let block = self.buf;
+        self.absorb_full_block(&block);
         self.pos = 0;
     }
 
     pub fn update(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
+        if self.pos > 0 {
             let take = (SHAKE256_RATE - self.pos).min(input.len());
             self.buf[self.pos..self.pos + take].copy_from_slice(&input[..take]);
             self.pos += take;
@@ -140,6 +235,16 @@ impl Shake256 {
             if self.pos == SHAKE256_RATE {
                 self.xor_block_and_permute();
             }
+        }
+        let mut chunks = input.chunks_exact(SHAKE256_RATE);
+        for chunk in &mut chunks {
+            let block: &[u8; SHAKE256_RATE] = chunk.try_into().unwrap();
+            self.absorb_full_block(block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.pos = rem.len();
         }
     }
 
@@ -262,5 +367,25 @@ mod tests {
         let mut big = [0u8; 300];
         r.read(&mut big);
         assert_eq!(&big[..64], hex_to_bytes(cases[4].1).as_slice());
+    }
+
+    #[test]
+    fn shake256_streaming_multiblock_matches_oneshot() {
+        let mut data = alloc::vec::Vec::with_capacity(4096);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..4096 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            data.push((s >> 56) as u8);
+        }
+        let oneshot = Shake256::digest::<64>(&data);
+        for &step in &[1usize, 7, 135, 136, 137, 272, 513] {
+            let mut h = Shake256::new();
+            for ch in data.chunks(step) {
+                h.update(ch);
+            }
+            let mut got = [0u8; 64];
+            h.finalize_xof().read(&mut got);
+            assert_eq!(got, oneshot, "streaming mismatch for chunk size {step}");
+        }
     }
 }
